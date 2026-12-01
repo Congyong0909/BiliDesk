@@ -12,6 +12,11 @@ public partial class PlayerWindow
     private TvPlaybackControls? _tvPlayback;
     private TvCursor? _tvCursor;
     private TvTheme? _tvTheme;
+    private const int TvQualityCommand = 1;
+    private const int TvDanmakuCommand = 2;
+    private const int TvSpeedCommand = 3;
+    private float _tvPlaybackRate = 1.0f;
+    private int _tvRateEpoch = -1;
     private bool IsTvPresentation => _tvPlayback != null;
     private bool TvDolbyEnabled => IsTvPresentation && Svc.Settings.TvDolbyVision;
     private DispatcherTimer? _tvDolbyStartup;
@@ -33,6 +38,8 @@ public partial class PlayerWindow
         ShowControls();
         ControlBar.Visibility = Visibility.Collapsed;
         _tvPlayback = new TvPlaybackControls(TimeText, ProgressSlider) { VerticalAlignment = VerticalAlignment.Bottom };
+        _tvPlaybackRate = 1.0f;
+        _tvRateEpoch = -1;
         _tvTheme = owner.Theme;
         _tvTheme.Attach(_tvPlayback);
         _tvTheme.Refresh();
@@ -96,7 +103,7 @@ public partial class PlayerWindow
         _resumeByStartTime = false;
         _restoreTvQualityPosition = true;
         FillQualityMenu(fallback.Quality);
-        _tvPlayback?.UpdateLabel(1, TvQualityLabel);
+        _tvPlayback?.UpdateLabel(TvQualityCommand, TvQualityLabel);
         ShowLoading("正在恢复上一个画质…");
         OnToast("杜比视界播放失败，正在恢复上一个画质");
         try
@@ -157,13 +164,42 @@ public partial class PlayerWindow
         _tvPlayback?.Show(
             new("播放／暂停", () => OnPlayPauseClick(this, new RoutedEventArgs())),
             new(TvQualityLabel, ShowTvQualities),
-            new(TvDanmakuLabel, () => { ToggleDanmaku(); _tvPlayback?.UpdateLabel(2, TvDanmakuLabel); }),
+            new(TvDanmakuLabel, () => { ToggleDanmaku(); _tvPlayback?.UpdateLabel(TvDanmakuCommand, TvDanmakuLabel); }),
+            new(TvSpeedLabel(ReadPlaybackRate()), ShowTvSpeeds),
             new("分 P", ShowTvParts),
             new("选集", ShowTvEpisodes));
     }
 
     private string TvQualityLabel => $"画质 · {QualityText.Text}";
     private string TvDanmakuLabel => _danmakuOn ? "弹幕 · 开" : "弹幕 · 关";
+    private static string TvSpeedLabel(float rate) => $"倍速 · {FormatTvRate(rate)}";
+    private static string FormatTvRate(float rate) => $"{FormatRateValue(rate).TrimEnd('0').TrimEnd('.')}×";
+
+    private void ShowTvSpeeds()
+    {
+        float current = ReadPlaybackRate();
+        _tvPlayback?.OpenMenu(SpeedPresets.Where(rate => rate >= 0.75f)
+            .Select(rate => new TvPlaybackControls.Entry(FormatTvRate(rate), () =>
+            {
+                _tvPlayback?.CloseMenu();
+                if (System.Math.Abs(rate - ReadPlaybackRate()) < 0.005f || ApplyPlaybackRate(rate, closePopup: false))
+                    _tvPlaybackRate = rate;
+                else OnToast("当前片源无法设置此倍速");
+            }, System.Math.Abs(rate - current) < 0.005f)));
+    }
+
+    private void RestoreTvPlaybackRate(int epoch)
+    {
+        if (!IsTvPresentation || _tvRateEpoch == epoch) return;
+        _tvRateEpoch = epoch;
+        float current = ReadPlaybackRate();
+        if (System.Math.Abs(current - _tvPlaybackRate) < 0.005f) UpdateSpeedText(current);
+        else if (!ApplyPlaybackRate(_tvPlaybackRate, closePopup: false))
+        {
+            _tvPlaybackRate = ReadPlaybackRate();
+            OnToast("当前片源无法沿用上一次的倍速");
+        }
+    }
 
     private void ShowTvQualities()
     {
@@ -173,7 +209,7 @@ public partial class PlayerWindow
         {
             _tvPlayback?.CloseMenu();
             if (item.qn != _currentQn) await SwitchQualityAsync(item.qn);
-            _tvPlayback?.UpdateLabel(1, TvQualityLabel);
+            _tvPlayback?.UpdateLabel(TvQualityCommand, TvQualityLabel);
         }, item.qn == _currentQn)));
     }
 
@@ -184,7 +220,7 @@ public partial class PlayerWindow
         {
             _tvPlayback?.CloseMenu();
             if (part.Cid != _currentCid) await SwitchToPageAsync(part);
-            _tvPlayback?.UpdateLabel(1, TvQualityLabel);
+            _tvPlayback?.UpdateLabel(TvQualityCommand, TvQualityLabel);
         }, part.Cid == _currentCid)));
     }
 
@@ -196,7 +232,7 @@ public partial class PlayerWindow
             {
                 _tvPlayback?.CloseMenu();
                 if (episode != _currentSeasonEpisode) await SwitchToSeasonEpisodeAsync(episode);
-                _tvPlayback?.UpdateLabel(1, TvQualityLabel);
+                _tvPlayback?.UpdateLabel(TvQualityCommand, TvQualityLabel);
             }, episode == _currentSeasonEpisode)));
     }
 

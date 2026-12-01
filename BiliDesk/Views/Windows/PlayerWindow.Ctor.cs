@@ -237,6 +237,7 @@ public partial class PlayerWindow : FluentWindow
         _mp.Playing += (_, _) => Dispatcher.BeginInvoke(new Action<int>(epoch =>
         {
             if (_closing || epoch != _mediaEpoch) return;
+            RestoreTvPlaybackRate(epoch);
             if (_tvDolbyFallback?.Epoch == epoch) _tvDolbyStartup?.Stop();
             // 首帧耗时(从 PlayMedia 算起): 与 [Timing] 那行对齐, 用来验证起播优化有没有效果
             if (_playWatch != null)

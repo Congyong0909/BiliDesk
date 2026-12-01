@@ -864,31 +864,46 @@ public partial class PlayerWindow : FluentWindow
     ///   反过来先 SetRate 的话, SyncDanmakuClockRate 内部那句 DanmakuClock() 会
     ///   用**旧速率**外推(而媒体已经按新速率跑了), 那一下就是用户看到的"顿一下"。
     /// </summary>
-    private void ApplyPlaybackRate(float rate, bool closePopup)
+    private bool ApplyPlaybackRate(float rate, bool closePopup)
     {
-        if (_mp == null) return;
+        if (_mp == null) return false;
         // 保留两位小数: 避免自定义输入留下 1.1499999 这种值, 显示与存储都不好看
         rate = Math.Clamp(MathF.Round(rate, 2), MinPlaybackRate, MaxPlaybackRate);
 
         SyncDanmakuClockRate(rate);
-        try { _mp.SetRate(rate); }
+        bool accepted;
+        try { accepted = _mp.SetRate(rate) == 0; }
         catch
         {
+            accepted = false;
+        }
+        if (!accepted)
+        {
+            float current = ReadPlaybackRate();
+            SyncDanmakuClockRate(current);
+            UpdateSpeedText(current);
             ShowSpeedCustomHint("设置倍速失败, 播放器可能正在切换片源");
-            return;
+            return false;
         }
 
         UpdateSpeedText(rate);
         if (SpeedCustomHint != null) SpeedCustomHint.Text = "";
         if (closePopup && SpeedPopup != null) SpeedPopup.IsOpen = false;
+        return true;
     }
 
     /// <summary>把控制栏上的倍速文字同步成实际速率(不传 = 读播放器当前值)。</summary>
     private void UpdateSpeedText(float? rate = null)
     {
-        var r = rate ?? _mp?.Rate ?? 1.0f;
-        if (r <= 0) r = 1.0f;
+        var r = rate ?? ReadPlaybackRate();
         if (SpeedText != null) SpeedText.Text = FormatRate(r);
+        _tvPlayback?.UpdateLabel(TvSpeedCommand, TvSpeedLabel(r));
+    }
+
+    private float ReadPlaybackRate()
+    {
+        try { return _mp?.Rate is > 0 and var rate ? rate : 1.0f; }
+        catch (ObjectDisposedException) { return 1.0f; }
     }
 
     /// <summary>带 x 后缀的显示文字, 如 1.0x / 1.25x / 4.0x。</summary>

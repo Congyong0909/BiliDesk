@@ -67,8 +67,9 @@ internal partial class TvWindow : Window
         ContentScroll.SizeChanged += (_, _) => SizeCards();
         Loaded += OnLoaded;
         _cursor = new TvCursor(this);
-        Closed += (_, _) => { _closed = true; _cursor.Dispose(); Theme.Dispose(); };
+        Closed += (_, _) => { _closed = true; _noticeTimer?.Stop(); _cursor.Dispose(); Theme.Dispose(); };
         PreviewKeyDown += OnPreviewKeyDown;
+        AddHandler(Mouse.PreviewMouseUpEvent, new MouseButtonEventHandler(OnPreviewMouseUp), handledEventsToo: true);
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs args)
@@ -164,7 +165,7 @@ internal partial class TvWindow : Window
         if (_closed) return;
         RenderSection();
         if (failure != null) Status.Text = failure;
-        if (focusAfter != null && IsActive)
+        if (focusAfter != null && IsActive && !PromptLayer.IsVisible)
             FocusElement(focusAfter() ?? FirstContent() ?? _navigation[_section]);
     }
 
@@ -377,13 +378,20 @@ internal partial class TvWindow : Window
 
     private Task LoginAsync()
     {
+        if (ShowLogin()) return OpenSectionAsync(_section);
+        FocusElement(FirstContent() ?? _navigation[_section]);
+        return Task.CompletedTask;
+    }
+
+    private bool ShowLogin()
+    {
         var login = new LoginWindow { Owner = this, WindowStartupLocation = WindowStartupLocation.CenterOwner };
         login.PreviewKeyDown += OnLoginKeyDown;
         login.ShowDialog();
-        if (!Svc.Session.HasLogin) { FocusElement(FirstContent() ?? _navigation[_section]); return Task.CompletedTask; }
+        if (!Svc.Session.HasLogin) return false;
         _historyLoaded = _favoritesLoaded = false;
         _following.SetAccount(null);
-        return OpenSectionAsync(_section);
+        return true;
     }
 
     private static void OnLoginKeyDown(object sender, KeyEventArgs args)
@@ -447,11 +455,18 @@ internal partial class TvWindow : Window
 
     private void OnPreviewKeyDown(object sender, KeyEventArgs args)
     {
-        if (args.Key == Key.Enter && args.IsRepeat) { args.Handled = true; return; }
+        if (PromptLayer.IsVisible) { HandlePromptKey(args); return; }
+        bool back = args.Key is Key.Escape or Key.BrowserBack ||
+            (args.Key == Key.Back && !ReferenceEquals(Keyboard.FocusedElement, SearchBox));
+        Key menuKey = args.Key == Key.System ? args.SystemKey : args.Key;
+        bool menu = (menuKey == Key.Apps && Keyboard.Modifiers == ModifierKeys.None) ||
+            (menuKey == Key.F10 && Keyboard.Modifiers == ModifierKeys.Shift);
+        if (args.IsRepeat && (args.Key == Key.Enter || back || menu)) { args.Handled = true; return; }
+        if (menu && TryOpenCardPrompt()) { args.Handled = true; return; }
         if (Keyboard.FocusedElement is not UIElement current)
         {
-            FocusElement(_navigation[_section]);
-            return;
+            current = _navigation[_section];
+            if (!back) { FocusElement(current); return; }
         }
         if (args.Key == Key.Enter && ReferenceEquals(current, SearchBox))
         {
@@ -465,12 +480,13 @@ internal partial class TvWindow : Window
             button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, button));
             return;
         }
-        if (args.Key is Key.Escape or Key.BrowserBack || (args.Key == Key.Back && current != SearchBox))
+        if (back)
         {
             args.Handled = true;
             if (_creator != null) CloseCreator();
+            else if (_section == Section.Recommend) OpenExitPrompt(current);
             else if (current != _navigation[_section]) FocusElement(_navigation[_section]);
-            else if (_section != Section.Recommend) _ = OpenSectionAsync(Section.Recommend);
+            else _ = OpenSectionAsync(Section.Recommend);
             return;
         }
         if (Direction(args.Key) is not { } direction || Keyboard.Modifiers != ModifierKeys.None) return;

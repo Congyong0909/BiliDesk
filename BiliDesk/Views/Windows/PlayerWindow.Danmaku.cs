@@ -942,7 +942,7 @@ public partial class PlayerWindow : FluentWindow
     private sealed class FlyingDanmaku
     {
         public Border Element = null!;
-        public TranslateTransform Translate = null!;
+        public TranslateTransform? Translate;
         /// <summary>上屏那一刻的媒体时间(秒)。位移 = f(当前媒体时间 - 它)</summary>
         public double SpawnClock;
         /// <summary>滚动: 横穿总时长。固定: 停留总时长。</summary>
@@ -1330,6 +1330,12 @@ public partial class PlayerWindow : FluentWindow
         //     泳道分配与"追尾校验"都拿这个宽度当"这条弹幕要占多宽"。
         //     去掉它会让相邻弹幕的横向间距归零, 密集时文字首尾相接糊成一片。
         //   ★ 绝不给它挂 DropShadowEffect: 违反上面第 1 条铁律(几十条同屏 = 几十次全像素合成)。
+        bool fixedPosition = mode is 4 or 5;
+        double canvasHeight = DanmakuCanvas.ActualHeight * _danmakuAreaRatio;
+        int slot = fixedPosition ? AllocateFixedSlot(mode == 5 ? _topSlots : _bottomSlots,
+            currentSeconds, Math.Max(1, (int)(canvasHeight / _laneHeight))) : -1;
+        if (fixedPosition && slot < 0) return;
+
         var border = new Border
         {
             Padding = _danmakuPill ? DanmakuPillPadding : DanmakuPlainPadding,
@@ -1339,8 +1345,6 @@ public partial class PlayerWindow : FluentWindow
             //   ★ 底衬画在**同一个 Border** 上 ⇒ 它的透明度跟着这个 Opacity 一起走,
             //     固定弹幕淡出时是"文字与胶囊一起淡", 不会出现"字淡了黑块还杵在那"。
             Opacity = _danmakuOpacity,
-            // RenderTransform 在这里预置好, 滚动弹幕直接拿它做位移动画
-            RenderTransform = new TranslateTransform(0, 0),
             Child = new TextBlock
             {
                 Text = text,
@@ -1359,9 +1363,10 @@ public partial class PlayerWindow : FluentWindow
             border.Background = DanmakuPillBrush;
         }
 
-        DanmakuCanvas.Children.Add(border);
         border.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         var width = Math.Max(1, border.DesiredSize.Width);
+        int lane = fixedPosition ? -1 : AllocateRollingLane(width, currentSeconds);
+        if (!fixedPosition && lane < 0) return;
 
         if (_danmakuPill)
         {
@@ -1371,14 +1376,8 @@ public partial class PlayerWindow : FluentWindow
             border.CornerRadius = new CornerRadius(border.DesiredSize.Height / 2.0);
         }
 
-        if (mode == 5 || mode == 4)
-        {
-            RenderFixed(border, mode, currentSeconds);
-        }
-        else
-        {
-            RenderRolling(border, width, currentSeconds);
-        }
+        if (fixedPosition) RenderFixed(border, width, mode, slot, canvasHeight, currentSeconds);
+        else RenderRolling(border, width, lane, currentSeconds);
     }
 
     // ---- 胶囊底衬的常量(2026-11-05) ----
@@ -1451,16 +1450,8 @@ public partial class PlayerWindow : FluentWindow
     /// ★ 这里**不起任何 WPF 动画**, 只把这条弹幕登记进 <see cref="_flying"/>,
     ///   位置由 <see cref="OnDanmakuRendering"/> 按视频时钟每帧算。理由见 _flying 的说明。
     /// </summary>
-    private void RenderRolling(Border border, double width, double currentSeconds)
+    private void RenderRolling(Border border, double width, int lane, double currentSeconds)
     {
-        var lane = AllocateRollingLane(width, currentSeconds);
-        if (lane < 0)
-        {
-            // 没有可用泳道 —— 宁可丢弃也不叠在一起(这正是"大量重叠"的根治点)
-            DanmakuCanvas.Children.Remove(border);
-            return;
-        }
-
         // 记录该泳道的占用信息, 供后续追尾校验使用
         _laneFreeAt![lane] = currentSeconds + _danmakuScrollSeconds;
         if (_laneLastWidth != null) _laneLastWidth[lane] = width;
@@ -1471,6 +1462,7 @@ public partial class PlayerWindow : FluentWindow
         // 预置到"刚好在画面右侧外", 第一帧就是进场位置(下方每帧会立刻覆盖成精确值)
         var translate = new TranslateTransform(canvasWidth, 0);
         border.RenderTransform = translate;
+        DanmakuCanvas.Children.Add(border);
 
         TrackFlying(new FlyingDanmaku
         {
@@ -1483,22 +1475,9 @@ public partial class PlayerWindow : FluentWindow
     }
 
     /// <summary>顶部/底部固定弹幕: 居中停留数秒后淡出(透明度同样由视频时钟算, 不用动画)</summary>
-    private void RenderFixed(Border border, int mode, double currentSeconds)
+    private void RenderFixed(Border border, double width, int mode, int slot, double canvasHeight, double currentSeconds)
     {
         var canvasWidth = DanmakuCanvas.ActualWidth;
-        var canvasHeight = DanmakuCanvas.ActualHeight * _danmakuAreaRatio;
-
-        var slotCount = Math.Max(1, (int)(canvasHeight / _laneHeight));
-        var table = mode == 5 ? _topSlots : _bottomSlots;
-        var slot = AllocateFixedSlot(table, currentSeconds, slotCount);
-        if (slot < 0)
-        {
-            DanmakuCanvas.Children.Remove(border);
-            return;
-        }
-
-        border.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-        var width = border.DesiredSize.Width;
         Canvas.SetLeft(border, Math.Max(0, (canvasWidth - width) / 2));
 
         // 顶部从上往下排, 底部从下往上排
@@ -1507,15 +1486,11 @@ public partial class PlayerWindow : FluentWindow
             : Math.Max(6, canvasHeight - 6 - (slot + 1) * _laneHeight);
         Canvas.SetTop(border, top);
 
-        // 横向不需要位移, 但 TranslateTransform 仍要挂一个: 逐帧代码按同一套逻辑处理两种弹幕
-        var translate = new TranslateTransform(0, 0);
-        border.RenderTransform = translate;
-        border.Opacity = 1;
+        DanmakuCanvas.Children.Add(border);
 
         TrackFlying(new FlyingDanmaku
         {
             Element = border,
-            Translate = translate,
             SpawnClock = currentSeconds,
             TotalSeconds = _danmakuFixedSeconds,
             IsFixed = true,
@@ -1547,8 +1522,7 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>
     /// 逐帧推进所有在飞的弹幕。
     ///
-    /// ★ 时间的唯一来源是 _mp.Time(真实媒体时间, 毫秒精度), 不是墙钟。
-    ///   于是"视频暂停"这件事**根本不需要分支**: 媒体时间不前进 ⇒ elapsed 不变 ⇒ 位置不变。
+    /// 弹幕位置由已校准的媒体时钟推算。暂停或缓冲时保留当前位置。
     ///   这正是原来用 DoubleAnimation 做不到的地方(那个走合成线程墙钟, 跟播放器无关)。
     ///
     /// 反过来在播放时它还顺带修好了另一件事: 弹幕现在与画面**帧同步**,
@@ -1581,6 +1555,13 @@ public partial class PlayerWindow : FluentWindow
             var elapsed = now - f.SpawnClock;
             if (elapsed < 0) elapsed = 0;   // 刚上屏/刚重建泳道时的取整误差, 不让它闪到画面外
 
+            if (Helpers.DanmakuMotion.IsFinished(elapsed, f.TotalSeconds))
+            {
+                DanmakuCanvas?.Children.Remove(f.Element);
+                _flying.RemoveAt(i);
+                continue;
+            }
+
             if (f.IsFixed)
             {
                 // ★★★ 必须**乘**基线不透明度, 不能直接赋值(2026-10-12 加不透明度时踩到):
@@ -1588,18 +1569,14 @@ public partial class PlayerWindow : FluentWindow
                 //   80%, 固定弹幕到了淡出阶段就会被这一行**覆盖回 100%** —— 表现为
                 //   "滑杆拖了没用, 只有滚动弹幕变淡, 顶/底的始终全不透明"。
                 //   现在 Opacity = 用户基线 × 淡出系数, 两个设置才真正叠加。
-                f.Element.Opacity = _danmakuOpacity
+                double opacity = _danmakuOpacity
                     * Helpers.DanmakuMotion.FixedOpacity(elapsed, f.TotalSeconds);
+                if (f.Element.Opacity != opacity) f.Element.Opacity = opacity;
             }
-            else
+            else if (f.Translate is { } translate)
             {
-                f.Translate.X = Helpers.DanmakuMotion.RollingX(canvasWidth, f.Width, elapsed, f.TotalSeconds);
-            }
-
-            if (Helpers.DanmakuMotion.IsFinished(elapsed, f.TotalSeconds))
-            {
-                DanmakuCanvas?.Children.Remove(f.Element);
-                _flying.RemoveAt(i);
+                double x = Helpers.DanmakuMotion.RollingX(canvasWidth, f.Width, elapsed, f.TotalSeconds);
+                if (translate.X != x) translate.X = x;
             }
         }
     }
