@@ -72,17 +72,19 @@ public class PlaybackEndPolicyTests
     }
 
     [Fact]
-    public void 重建过一次仍假EOF_再兜底从头()
+    public void 重建过一次仍假EOF_换源保留跳转位置()
     {
-        Assert.Equal(PlaybackEndAction.RestartFromStart,
+        Assert.Equal(PlaybackEndAction.RecoverSeekSource,
             Decide(pos: 300_000, seekPending: true, seekRebuildTried: true));
     }
 
     [Fact]
-    public void 重建和从头都用完_失败重试()
+    public void 跳转还没落地时报告片尾或未知时长_仍恢复跳转()
     {
-        Assert.Equal(PlaybackEndAction.Fail,
-            Decide(pos: 300_000, seekPending: true, seekRebuildTried: true, restartTried: true));
+        Assert.Equal(PlaybackEndAction.RecoverSeekSource,
+            Decide(pos: 600_000, seekLooksUnlanded: true, seekRebuildTried: true));
+        Assert.Equal(PlaybackEndAction.RecoverSeekSource,
+            Decide(pos: 0, dur: 0, seekPending: true, seekRebuildTried: true));
     }
 
     [Fact]

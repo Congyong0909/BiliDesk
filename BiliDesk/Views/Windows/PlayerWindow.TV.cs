@@ -1,3 +1,4 @@
+using System;
 using System.Linq;
 using System.Windows;
 using System.Windows.Input;
@@ -22,6 +23,8 @@ public partial class PlayerWindow
     private DispatcherTimer? _tvDolbyStartup;
     private TvDolbyFallback? _tvDolbyFallback;
     private bool _restoreTvQualityPosition;
+    private DispatcherTimer? _tvSeekTimer;
+    private long _tvSeekTarget = -1;
 
     private sealed record TvDolbyFallback(int Epoch, int Quality, long Position, string Url,
         string? AudioUrl, string? ListenAudioUrl, string[] Backups);
@@ -55,6 +58,8 @@ public partial class PlayerWindow
     internal void EndTvPresentation(bool restoreDesktop)
     {
         if (_tvPlayback == null) return;
+        CancelTvSeek();
+        _tvPlayback.Hide();
         ClearTvDolbyFallback();
         Activated -= OnTvActivated;
         _tvTheme = null;
@@ -131,16 +136,18 @@ public partial class PlayerWindow
         };
         if (key == null) return args.Key == Key.F;
         if (args.IsRepeat && key is TvKey.Confirm or TvKey.Back) return true;
-        if (key == TvKey.Confirm && FailOverlay.IsVisible && _tvPlayback.Layer == TvPlayerLayer.Hidden)
+        if (key == TvKey.Confirm && FailOverlay.IsVisible)
         {
+            _tvPlayback.Hide();
+            FocusTvHost();
             OnRetryClick(this, new RoutedEventArgs());
             return true;
         }
 
         switch (TvNavigation.PlayerAction(_tvPlayback.Layer, key.Value))
         {
-            case TvPlayerAction.SeekBack: SeekRelative(-5); break;
-            case TvPlayerAction.SeekForward: SeekRelative(5); break;
+            case TvPlayerAction.SeekBack: QueueTvSeek(-5_000); break;
+            case TvPlayerAction.SeekForward: QueueTvSeek(5_000); break;
             case TvPlayerAction.VolumeUp: SetVolume(_volumeCache + VolumeStep); break;
             case TvPlayerAction.VolumeDown: SetVolume(_volumeCache - VolumeStep); break;
             case TvPlayerAction.ShowControls: ShowTvControls(); break;
@@ -151,6 +158,36 @@ public partial class PlayerWindow
             case TvPlayerAction.Exit: Close(); break;
         }
         return true;
+    }
+
+    private void QueueTvSeek(long deltaMs)
+    {
+        if (_tvPlayback == null || _closing || _isLive || _loadRunning || FailOverlay.IsVisible) return;
+        long length = _mp.Length;
+        if (length <= 0) return;
+        long baseline = _tvSeekTarget >= 0 ? _tvSeekTarget : _pendingSeekMs >= 0 ? _pendingSeekMs : _mp.Time;
+        _tvSeekTarget = Math.Clamp(Math.Max(0, baseline) + deltaMs, 0, Math.Max(0, length - 500));
+        _tvPlayback.PreviewSeek(_tvSeekTarget * 1000.0 / length,
+            $"{FormatClock(TimeSpan.FromMilliseconds(_tvSeekTarget))} / {FormatClock(TimeSpan.FromMilliseconds(length))}");
+        if (_tvSeekTimer == null)
+        {
+            _tvSeekTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+            _tvSeekTimer.Tick += (_, _) =>
+            {
+                long target = _tvSeekTarget;
+                CancelTvSeek();
+                if (target >= 0 && !_loadRunning && !FailOverlay.IsVisible) SeekTo(target);
+            };
+        }
+        _tvSeekTimer.Stop();
+        _tvSeekTimer.Start();
+    }
+
+    private void CancelTvSeek()
+    {
+        _tvSeekTimer?.Stop();
+        _tvSeekTarget = -1;
+        _tvPlayback?.EndSeekPreview();
     }
 
     private void FocusTvHost()

@@ -15,21 +15,56 @@ internal partial class TvPlaybackControls : UserControl
 
     private Button? _commandFocus;
     private Button? _menuFocus;
+    private readonly TextBlock _timeSource;
+    private readonly Slider _progressSource;
+    private readonly DispatcherTimer _seekProgressTimer = new() { Interval = TimeSpan.FromSeconds(2) };
+    private bool _previewingSeek;
 
     internal TvPlaybackControls(TextBlock time, Slider progress)
     {
         InitializeComponent();
-        Clock.SetBinding(TextBlock.TextProperty, new Binding(nameof(TextBlock.Text)) { Source = time, Mode = BindingMode.OneWay });
-        Progress.SetBinding(ProgressBar.ValueProperty, new Binding(nameof(Slider.Value)) { Source = progress, Mode = BindingMode.OneWay });
+        _timeSource = time;
+        _progressSource = progress;
+        BindPlaybackProgress();
+        _seekProgressTimer.Tick += (_, _) =>
+        {
+            _seekProgressTimer.Stop();
+            if (Layer == TvPlayerLayer.Hidden) Visibility = Visibility.Collapsed;
+        };
         Visibility = Visibility.Collapsed;
     }
 
-    internal TvPlayerLayer Layer => Visibility != Visibility.Visible ? TvPlayerLayer.Hidden
+    internal TvPlayerLayer Layer => Commands.Visibility != Visibility.Visible ? TvPlayerLayer.Hidden
         : Menu.Visibility == Visibility.Visible ? TvPlayerLayer.Menu : TvPlayerLayer.Controls;
+
+    private void BindPlaybackProgress()
+    {
+        Clock.SetBinding(TextBlock.TextProperty, new Binding(nameof(TextBlock.Text)) { Source = _timeSource, Mode = BindingMode.OneWay });
+        Progress.SetBinding(ProgressBar.ValueProperty, new Binding(nameof(Slider.Value)) { Source = _progressSource, Mode = BindingMode.OneWay });
+    }
+
+    internal void PreviewSeek(double progress, string time)
+    {
+        _previewingSeek = true;
+        Clock.Text = time;
+        Progress.Value = progress;
+        Visibility = Visibility.Visible;
+        _seekProgressTimer.Stop();
+        _seekProgressTimer.Start();
+    }
+
+    internal void EndSeekPreview()
+    {
+        if (!_previewingSeek) return;
+        _previewingSeek = false;
+        BindPlaybackProgress();
+    }
 
     internal void Show(params Entry[] entries)
     {
+        _seekProgressTimer.Stop();
         Visibility = Visibility.Visible;
+        Commands.Visibility = Visibility.Visible;
         _commandFocus = Fill(Commands, entries, out _);
         Highlight(_commandFocus);
     }
@@ -37,6 +72,8 @@ internal partial class TvPlaybackControls : UserControl
     internal void Hide()
     {
         CloseMenu();
+        _seekProgressTimer.Stop();
+        Commands.Visibility = Visibility.Collapsed;
         Visibility = Visibility.Collapsed;
     }
 

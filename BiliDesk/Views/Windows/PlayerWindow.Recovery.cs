@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using System.Windows;
+using BiliDesk.Helpers;
 using BiliDesk.Services;
 using BiliDesk.Utils;
 using LibVLCSharp.Shared;
@@ -10,6 +11,64 @@ namespace BiliDesk.Views;
 
 public partial class PlayerWindow : FluentWindow
 {
+    private long? _seekRecoveryTarget;
+    private bool _seekMuxLookupInFlight;
+    private string? _lastStallRebuildHost;
+    private long _stallResumeMs;
+
+    private async Task RecoverSeekSourceAsync(long targetMs)
+    {
+        if (_closing || _seekMuxLookupInFlight) return;
+        if (_seekRecoveryTarget.HasValue || _isLocalPlayback || _isListenMode || _isReliableSeekSource || targetMs < 0)
+        {
+            FailSeekRecovery(targetMs);
+            return;
+        }
+
+        var gen = _loadGen;
+        var epoch = _mediaEpoch;
+        var issuedAt = _seekIssuedAt;
+        _seekRecoveryTarget = targetMs;
+        _seekMuxLookupInFlight = true;
+        ShowLoading("正在尝试合流线路继续跳转…");
+        ClearSeekWatchdog(hideBuffering: false);
+
+        var (ok, _, url, backups, durationMs, qualities, actualQn, audio, _, _, _, _, _) =
+            await Svc.Api.GetPlayUrlAsync(_currentBvid, _currentCid, qn: 64,
+                audioTier: Svc.Settings.PreferredAudioTier, tvPlayback: IsTvPresentation);
+        if (_closing || gen != _loadGen || issuedAt != _seekIssuedAt) return;
+        _seekMuxLookupInFlight = false;
+        if (epoch != _mediaEpoch || _switchingQuality) return;
+        if (!ok || string.IsNullOrEmpty(url) || !string.IsNullOrEmpty(audio) || actualQn is <= 0 or > 64 ||
+            (durationMs > 0 && (targetMs >= durationMs || (_totalMs > 0 && Math.Abs(durationMs - _totalMs) > 3_000))))
+        {
+            FailSeekRecovery(targetMs);
+            return;
+        }
+
+        _lastPlayUrl = url;
+        _lastAudioUrl = null;
+        RememberPlayUrlFreshness(url, backups);
+        var merged = QualityMenuPolicy.Merge(_qualities, qualities, TvDolbyEnabled);
+        _qualities.Clear();
+        _qualities.AddRange(merged);
+        FillQualityMenu(actualQn);
+        _tvPlayback?.UpdateLabel(TvQualityCommand, TvQualityLabel);
+        _eofSeekRebuildTried = true;
+        _startTimeRebuildRetried = true;
+        WriteLibVLCDebug($"[Seek] 改用合流 qn={actualQn} host={HostOf(url)} target={targetMs}ms\n");
+        OnToast($"正在以 {QualityText.Text} 继续跳转");
+        RebuildMediaAndSeek(targetMs, retryOnFailure: true);
+    }
+
+    private void FailSeekRecovery(long targetMs)
+    {
+        _seekRecoveryTarget = targetMs >= 0 ? targetMs : null;
+        ClearSeekWatchdog(hideBuffering: false);
+        WriteLibVLCDebug($"[Seek] 无法到达 {targetMs}ms，等待重试\n");
+        ShowFail("无法跳到所选位置，请重试");
+    }
+
     // ------------------------------------------------------------ 播放中途卡顿的自愈
     //
     // ★★★ 2026-11-14(issue #81「长时间播放/听视频后出现正在缓冲并卡住」):
@@ -66,7 +125,7 @@ public partial class PlayerWindow : FluentWindow
                     $"[Stall] 卡顿自愈第{_stallPolicy.Rebuilds}次: 重建 input " +
                     $"pos={posMs}ms listen={_isListenMode} " +
                     $"deadline={_playUrlDeadline} url={HostOf(CurrentMediaUrl)}\n");
-                _ = RecoverFromStallAsync();
+                _ = RecoverFromStallAsync(posMs);
                 break;
 
             case StallRecoveryAction.GiveUp:
@@ -87,11 +146,13 @@ public partial class PlayerWindow : FluentWindow
     /// ★ 重建前先做两件"如果真是地址过期就必须做"的事:
     ///   重取 playurl(旧地址 403 时重建等于白重建)、必要时换一条候选线路。
     /// </summary>
-    private async Task RecoverFromStallAsync()
+    private async Task RecoverFromStallAsync(long posBeforeRefresh)
     {
         if (_closing || _mp == null || _stallRecoveryInFlight) return;
 
         var gen = _loadGen;
+        var attempt = _stallPolicy.Rebuilds;
+        var stalledHost = HostOf(CurrentMediaUrl);
         _stallRecoveryInFlight = true;
         try
         {
@@ -105,15 +166,18 @@ public partial class PlayerWindow : FluentWindow
                 await RefreshPlayUrlAsync();
                 if (_closing || gen != _loadGen) return;
                 // 重取期间用户拖了进度条/发起了新跳转: 让位给 seek 看门狗。
-                if (_isSeeking || _pendingSeekMs >= 0) return;
+                if (_isSeeking || _pendingSeekMs >= 0 || _seekMuxLookupInFlight) return;
             }
 
-            // ② 同一条线路已经卡死过两次: 换一条候选 CDN 再试(只影响"下次重建用的地址")。
-            if (_stallPolicy.Rebuilds >= 2) UseBackupUrlIfAny();
+            // 冻结恢复后即使进度重新推进，也记住本片上一次重连的线路。
+            if (attempt >= 2 || stalledHost == _lastStallRebuildHost)
+                UseBackupUrlIfAny("Stall");
+            _lastStallRebuildHost = stalledHost;
 
             // ③ 起新 input, 位置接回来。聆听态由 RebuildMediaAndSeek 自己挑音轨地址。
-            var resume = _lastKnownMs > 0 ? _lastKnownMs : 0;
-            RebuildMediaAndSeek(resume, stallRecovery: true);
+            if (attempt <= 1 || posBeforeRefresh > _stallResumeMs)
+                _stallResumeMs = Math.Max(0, posBeforeRefresh);
+            RebuildMediaAndSeek(_stallResumeMs, stallRecovery: true);
 
             // 旧的位置基线作废: 新 input 从 Opening 开始, 下一跳重新取参照。
             _stallLastMs = -1;
@@ -182,7 +246,7 @@ public partial class PlayerWindow : FluentWindow
         _urlRefreshAttemptAt = Environment.TickCount64;
         try
         {
-            var (ok, err, main, backups, _, _, _, audioUrl, _, _, _, _, _) =
+            var (ok, err, main, backups, _, _, actualQn, audioUrl, _, _, _, _, _) =
                 await Svc.Api.GetPlayUrlAsync(bvid, cid, qn, Svc.Settings.PreferredAudioTier, tvPlayback: IsTvPresentation);
 
             // 期间换了片/换了分P: 结果是上一条的, 丢掉
@@ -198,6 +262,11 @@ public partial class PlayerWindow : FluentWindow
             //   · 原来没有音轨(durl 单流 / 本地合流)就不要凭空塞一条 slave 进去
             //     (那等于给同一个文件再挂一条音轨, 声音会叠)。
             var wasDash = !string.IsNullOrEmpty(_lastAudioUrl);
+            if (wasDash != !string.IsNullOrEmpty(audioUrl) || actualQn != qn)
+            {
+                WriteLibVLCDebug($"[UrlFresh] 新地址与当前播放源不匹配 qn={actualQn} expected={qn}\n");
+                return;
+            }
             _lastPlayUrl = main;
             RememberPlayUrlFreshness(main, backups);
             if (wasDash && !string.IsNullOrEmpty(audioUrl)) _lastAudioUrl = audioUrl;
@@ -217,25 +286,27 @@ public partial class PlayerWindow : FluentWindow
 
     /// <summary>
     /// 换一条候选线路(playurl 的 backups)作为"下次重建用的地址"。
-    /// ★ 只在**已经重建失败过两次**时调: 同一条 CDN 刚卡死过, 原地重试大概率还是它。
     /// ★ 聆听态跳过: backups 是**视频流**的候选, 音轨地址没有对应的候选表
     ///   (音频那条靠 CdnService.SelectSecondaryUrl 在重取地址时换)。
     /// </summary>
-    private void UseBackupUrlIfAny()
+    private void UseBackupUrlIfAny(string reason)
     {
         if (_isListenMode || _backups.Count == 0) return;
         if (string.IsNullOrEmpty(_lastPlayUrl) ||
             !_lastPlayUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)) return;
 
-        // ★ 2026-11-20 勘误: 这里原来会"优先挑一条非华为云的候选", 依据是
-        //   CdnService.IsSeekHostileUrl(按 host 判"不能 seek")。那个判据已被实测推翻
-        //   (见 CdnService 里"seek 兼容性"那段), 所以恢复成单纯的顺序取用。
-        var next = _backups[0];
-        _backups.RemoveAt(0);
-        if (string.IsNullOrEmpty(next) || string.Equals(next, _lastPlayUrl, StringComparison.Ordinal))
-            return;
+        var currentHost = HostOf(_lastPlayUrl);
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var index = _backups.FindIndex(url =>
+            Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme is "https" or "http" &&
+            !string.Equals(uri.Host, currentHost, StringComparison.OrdinalIgnoreCase) &&
+            (UrlParser.ExtractQueryLong(url, "deadline") is var deadline && (deadline <= 0 || deadline > now)));
+        if (index < 0) return;
+        var next = _backups[index];
+        _backups.RemoveAt(index);
         _lastPlayUrl = next;
-        WriteLibVLCDebug($"[Stall] 换候选线路: {HostOf(next)}\n");
+        _playUrlDeadline = UrlParser.ExtractQueryLong(next, "deadline");
+        WriteLibVLCDebug($"[{reason}] 换候选线路: {currentHost} → {HostOf(next)}\n");
     }
 
     /// <summary>
@@ -260,7 +331,7 @@ public partial class PlayerWindow : FluentWindow
 
         _errorRecoveryTried = true;
         WriteLibVLCDebug("[Stall] 播放出错 → 用刷新后的地址自动重建一次\n");
-        _ = RecoverFromStallAsync();
+        _ = RecoverFromStallAsync(_lastKnownMs);
         return true;
     }
 

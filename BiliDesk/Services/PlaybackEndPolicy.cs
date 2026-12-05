@@ -9,6 +9,9 @@ public enum PlaybackEndAction
     /// <summary>疑似 seek 假 EOF: 按原目标重建一次 Media 再跳过去。</summary>
     RebuildSeek,
 
+    /// <summary>尝试用合流来源接续跳转，失败时保留目标供重试。</summary>
+    RecoverSeekSource,
+
     /// <summary>远端流提前结束: 从最后已知位置重建 input 继续播。</summary>
     ResumeFromPosition,
 
@@ -31,7 +34,7 @@ public enum PlaybackEndAction
 /// ★ 规则(顺序即优先级):
 ///   1. 位置真的在片尾(或时长未知) → 播完;
 ///   2. 没有可重建的源 → 失败(不要把播完当兜底);
-///   3. 有未落地的 seek → 先重建到目标; 已经重建过就再兜底从头起播;
+///   3. 有未落地的 seek → 先重建到目标，再尝试合流来源;
 ///   4. 普通提前 EOF → 从最后位置续播(有次数上限);
 ///   5. 以上都不行 → 从头起播一次; 还不行 → 失败态。
 ///   **任何一条路径都不会在"位置还在中间"时返回 <see cref="PlaybackEndAction.Finished"/>。**
@@ -66,7 +69,8 @@ public static class PlaybackEndPolicy
         bool hasPlayableSource)
     {
         // 1) 直播 / 位置确实在片尾 / 时长未知: 这就是正常的结束。
-        if (isLive || ResumePolicy.IsNearEnd(posMs, durationMs))
+        if (isLive || (!seekLooksUnlanded && (durationMs > 0 || !seekPending) &&
+                       ResumePolicy.IsNearEnd(posMs, durationMs)))
             return PlaybackEndAction.Finished;
 
         // 2) 地址都没了, 任何"重建"都是空转; 也不能借机显示播完。
@@ -77,7 +81,7 @@ public static class PlaybackEndPolicy
         if (seekPending || seekLooksUnlanded)
         {
             if (!seekRebuildTried) return PlaybackEndAction.RebuildSeek;
-            return restartFromStartTried ? PlaybackEndAction.Fail : PlaybackEndAction.RestartFromStart;
+            return PlaybackEndAction.RecoverSeekSource;
         }
 
         // 4) 普通提前 EOF: 从最后已知位置续播(次数有上限)。

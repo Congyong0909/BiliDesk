@@ -84,7 +84,7 @@ public static class BufferPolicy
     /// <param name="userMs">用户设置的手动值(SettingsStore.NetworkCachingMs, 已夹取)</param>
     /// <param name="auto">是否自动档(设置页「缓冲策略」)</param>
     public static int Resolve(BufferMediaKind kind, string? mediaUrl, bool shortVideo,
-        int userMs, bool auto)
+        int userMs, bool auto, bool recoveringStall = false)
     {
         if (!auto)
         {
@@ -108,7 +108,7 @@ public static class BufferPolicy
         // ★ 2026-11-21: 这里原来是"实测吞吐 / 假设码率"分四档。CDN 测速策略删除后
         //   那个吞吐值恒为 0, 四档只会永远落到同一个分支 —— 与其留一段假装在自适应的
         //   死代码, 不如把结论写实: 点播就 1000ms, 靠 StallBoostMs 应对真实抖动。
-        var baseMs = VodAutoMs;
+        var baseMs = recoveringStall && !shortVideo ? 2000 : VodAutoMs;
 
         // 极短片: 预读超过 1 秒大概率白等(还没缓冲满就播完了)
         if (shortVideo) baseMs = Math.Min(baseMs, ShortVideoCapMs);

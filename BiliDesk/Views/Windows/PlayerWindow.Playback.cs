@@ -179,6 +179,7 @@ public partial class PlayerWindow : FluentWindow
     {
         if (_closing || _mp == null) return;
         if (_aid <= 0 || _currentCid <= 0) return;
+        if (_seekRecoveryTarget.HasValue) return;
         // ★ 跳转还没确认时 _mp.Time 只是受理回执, 不是真实进度(见 MaybeSyncProgress)。
         if (!seekConfirmed &&
             (_pendingSeekMs >= 0 || Environment.TickCount64 < _seekGraceUntil)) return;
@@ -365,8 +366,9 @@ public partial class PlayerWindow : FluentWindow
 
             _seekObservedMs = time;
 
-            if (settled || landedElsewhere)
+            if (settled || (landedElsewhere && !_seekRecoveryTarget.HasValue))
             {
+                _seekRecoveryTarget = null;
                 ClearSeekWatchdog();
                 // 跳转**确认落地**后补报一次: 位置是真的, 可以立刻写本机/云端
                 // (以前是在松手那一刻用受理回执报, 会写出一条从没播放过的进度)。
@@ -405,7 +407,10 @@ public partial class PlayerWindow : FluentWindow
                 }
                 else
                 {
-                    ClearSeekWatchdog();
+                    if (_seekRecoveryTarget.HasValue || (!_isReliableSeekSource && !_isListenMode))
+                        _ = RecoverSeekSourceAsync(_pendingSeekMs);
+                    else
+                        ClearSeekWatchdog();
                 }
             }
             else if (now - _seekIssuedAt > SeekBufferingDelayMs &&
@@ -901,7 +906,7 @@ public partial class PlayerWindow : FluentWindow
             // 位置冻结得够久就重建一次 input —— 这正是用户手动"切一下听视频"做的事。
             // 决策(阈值/退避/上限)全在 StallRecoveryPolicy, 这里只负责执行动作。
             // ★ 正在换清晰度时不算"可救": 那条路自己会重建 input, 两边一起动手会互相打断。
-            var recoverable = !_stallRecoveryInFlight && !_switchingQuality;
+            var recoverable = !_stallRecoveryInFlight && !_switchingQuality && !_seekMuxLookupInFlight;
             var action = _stallPolicy.Tick(Environment.TickCount64, frozen: true, recoverable: recoverable);
             HandleStallAction(action, now);
             return;
@@ -1169,6 +1174,9 @@ public partial class PlayerWindow : FluentWindow
         _seekRebuildTried = false;
         _eofSeekRebuildTried = false;
         _eofFallbackToStartTried = false;
+        _startTimeRebuildRetried = false;
+        _seekRecoveryTarget = null;
+        _seekMuxLookupInFlight = false;
 
         // ★★★ 2026-11-05 修「播完 → 点进度条 → 画面全黑、重播按钮消失、没有画面」。
         //   已结束的 input 上发 seek 是**无效操作**: libvlc 只把 Time 改成目标值当回执,
@@ -1324,6 +1332,7 @@ public partial class PlayerWindow : FluentWindow
         {
             // 地址没了(直播失效/切走了): 同样别把重播入口弄丢
             if (stallRecovery) ShowFail("播放地址已失效, 请点击重试重新获取");
+            else if (retryOnFailure && targetMs > 0) FailSeekRecovery(targetMs);
             else if (retryOnFailure) ShowFail("播放中断，请点击重试");
             else RestoreEndedOverlay();
             return;
@@ -1367,7 +1376,7 @@ public partial class PlayerWindow : FluentWindow
         //   起播后由 Playing 事件里的 `_mp.Time = resumeTarget` 完成定位(见 Fields 里
         //   _startTimeRebuildRetried 的说明)。
         if (!PlayMedia(BuildMedia(urlForRebuild, audioForRebuild,
-                startTimeLocate ? targetMs : 0)))
+                startTimeLocate ? targetMs : 0, recoveringStall: stallRecovery)))
         {
             _resumeAfterSwitchMs = 0;
             _resumeByStartTime = false;
@@ -1377,6 +1386,7 @@ public partial class PlayerWindow : FluentWindow
             // ★ 卡顿自愈发起的重建: 退回"已播完"是误导(用户会以为片子看完了),
             //   应该给出可重试的失败态。
             if (stallRecovery) ShowFail("网络卡顿，自动重连失败，请检查网络后重试");
+            else if (retryOnFailure && targetMs > 0) FailSeekRecovery(targetMs);
             else if (retryOnFailure) ShowFail("播放中断，请点击重试");
             else RestoreEndedOverlay();
         }
@@ -1545,7 +1555,7 @@ public partial class PlayerWindow : FluentWindow
         //   立刻改成**目标值**(受理回执), 但它并不代表画面真的到了那里。把这个值写进
         //   本机/云端记录, 就得到一条"用户从没看过"的进度; 下次打开又从坏位置续播,
         //   形成"每次打开都提示已播完"的循环。等待确认期间一律不落库。
-        if (_pendingSeekMs >= 0 || Environment.TickCount64 < _seekGraceUntil) return;
+        if (_seekRecoveryTarget.HasValue || _pendingSeekMs >= 0 || Environment.TickCount64 < _seekGraceUntil) return;
         if (_aid <= 0 || _currentCid <= 0) return;
 
         var progressSec = _mp.Time / 1000;
@@ -1596,7 +1606,11 @@ public partial class PlayerWindow : FluentWindow
     {
         // 已经在「已播完」态: 重复的 EOF 事件(同一条 input 可能补发)不再处理,
         // 否则会在重播页上又触发一次重建/续播。
-        if (_ended) return;
+        if (_ended || _seekMuxLookupInFlight) return;
+
+        bool seekReopening = _resumeAfterSwitchMs > 0 && (_eofSeekRebuildTried || _seekRebuildTried);
+        long seekTarget = _pendingSeekMs >= 0 ? _pendingSeekMs
+            : seekReopening ? _resumeAfterSwitchMs : _seekRecoveryTarget ?? _lastSeekTargetMs;
 
         // ★★★ 2026-11-20: `:start-time` 重建"起播了却没定位"的兜底。
         //
@@ -1613,7 +1627,7 @@ public partial class PlayerWindow : FluentWindow
         if (StartTimeLocatePolicy.ShouldRetryWithoutStartTime(
                 rebuiltViaStartTime: _rebuiltViaStartTime,
                 alreadyRetried: _startTimeRebuildRetried,
-                lastSeekTargetMs: _lastSeekTargetMs,
+                lastSeekTargetMs: seekTarget,
                 lastKnownMs: _lastKnownMs,
                 isLive: _isLive,
                 isLocal: _isLocalPlayback,
@@ -1622,11 +1636,11 @@ public partial class PlayerWindow : FluentWindow
             _startTimeRebuildRetried = true;
             WriteLibVLCDebug(
                 $"[EndReached] :start-time 定位没生效(pos={_lastKnownMs}ms " +
-                $"target={_lastSeekTargetMs}ms) → 改用「正常起播 + 设 Time」重试\n");
+                $"target={seekTarget}ms) → 改用「正常起播 + 设 Time」重试\n");
             _ended = false;
             ShowLoading("正在跳转…");
             ClearSeekWatchdog(hideBuffering: false);
-            RebuildMediaAndSeek(_lastSeekTargetMs, startTimeLocate: false);
+            RebuildMediaAndSeek(seekTarget, startTimeLocate: false);
             return;
         }
 
@@ -1646,9 +1660,9 @@ public partial class PlayerWindow : FluentWindow
         var seekAgeMs = _seekIssuedAt >= 0
             ? Environment.TickCount64 - _seekIssuedAt
             : long.MaxValue;
-        var seekLooksUnlanded = _lastSeekTargetMs >= 0 &&
+        var seekLooksUnlanded = seekReopening || _seekRecoveryTarget.HasValue || (seekTarget >= 0 &&
                                 seekAgeMs <= SeekEofRecoverWindowMs &&
-                                Math.Abs(_lastKnownMs - _lastSeekTargetMs) > SeekEofRecoverMinMissMs;
+                                Math.Abs(_lastKnownMs - seekTarget) > SeekEofRecoverMinMissMs);
         // ★★★ 2026-11-19(issue #88 / #93): 到底是不是"播完了"由 PlaybackEndPolicy 统一裁决。
         //   核心约束: **位置还在中间时绝不返回 Finished** —— 以前"重建预算用完"就直接
         //   显示已播完, 正是用户报的"拖动进度条/从历史打开长视频后直接显示已播完"。
@@ -1662,7 +1676,7 @@ public partial class PlayerWindow : FluentWindow
             isLive: _isLive,
             seekPending: _pendingSeekMs >= 0,
             seekLooksUnlanded: seekLooksUnlanded,
-            seekRebuildTried: _eofSeekRebuildTried,
+            seekRebuildTried: _eofSeekRebuildTried || _seekRebuildTried,
             canResume: canResumeFromPosition,
             resumeCount: _eofResumeCount,
             resumeMax: EofResumeMax,
@@ -1678,18 +1692,22 @@ public partial class PlayerWindow : FluentWindow
         {
             case PlaybackEndAction.RebuildSeek:
             {
-                var target = _pendingSeekMs >= 0 ? _pendingSeekMs : _lastSeekTargetMs;
                 _ended = false;
                 _eofSeekRebuildTried = true;
                 WriteLibVLCDebug(
-                    $"[EndReached] 疑似远跳假EOF(target={target}ms time={_lastKnownMs}ms " +
+                    $"[EndReached] 疑似远跳假EOF(target={seekTarget}ms time={_lastKnownMs}ms " +
                     $"pending={_pendingSeekMs}) → 重建 Media 续跳\n");
                 // ★ 先换文案再清看门狗并保持遮罩可见: 避免淡出/淡入造成闪屏。
                 ShowLoading("正在跳转…");
                 ClearSeekWatchdog(hideBuffering: false);
-                RebuildMediaAndSeek(target);
+                UseBackupUrlIfAny("Seek");
+                RebuildMediaAndSeek(seekTarget, retryOnFailure: true);
                 return;
             }
+
+            case PlaybackEndAction.RecoverSeekSource:
+                _ = RecoverSeekSourceAsync(seekTarget);
+                return;
 
             case PlaybackEndAction.ResumeFromPosition:
             {

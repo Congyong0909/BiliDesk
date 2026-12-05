@@ -801,7 +801,8 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void ApplyPreferredQuality()
     {
-        _currentQn = QualityPreference.RequestQn(Svc.Settings.PreferredQualityQn);
+        var preferred = IsTvPresentation ? QualityPreference.AutoQn : Svc.Settings.PreferredQualityQn;
+        _currentQn = QualityPreference.RequestQn(preferred);
         // ★ 顺手把控件栏那个清晰度按钮的文案摆成"**本次要请求的**档位"(2026-10-04)。
         //
         // 为什么必须在这里写一次: XAML 里 `QualityText` 的初值是写死的 "1080P"。
@@ -811,7 +812,7 @@ public partial class PlayerWindow : FluentWindow
         // 之前写死 qn=80 时它与请求一致所以看不出来, 有了这个设置项就变成实打实的错报。
         // 本地文件/直播那两条路随后会各自用 "本地"/"直播" 覆盖掉它, 不受这里影响。
         if (QualityText != null)
-            QualityText.Text = QualityPreference.ShortLabelOf(Svc.Settings.PreferredQualityQn);
+            QualityText.Text = QualityPreference.ShortLabelOf(preferred);
     }
 
     /// <summary>
@@ -821,6 +822,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void ResetForNewMedia()
     {
+        CancelTvSeek();
         ClearTvDolbyFallback();
         // ★ 自动连播: 换片就收掉倒计时。本条换片可能是连播自己发起的(已经停表, 幂等),
         //   更可能是用户手动换的 —— 后者若还留着倒计时, 它会在新片播到一半时突然换走。
@@ -961,6 +963,10 @@ public partial class PlayerWindow : FluentWindow
         _seekBounceAt = -1;
         _seekIssuedAt = -1;
         _lastSeekTargetMs = -1;
+        _seekRecoveryTarget = null;
+        _seekMuxLookupInFlight = false;
+        _lastStallRebuildHost = null;
+        _stallResumeMs = 0;
         // ★★★ 2026-11-19(issue #93): 这条字段登记在 PerMediaStateFields 里, 但以前**从来没清过**。
         //   上一条视频残留的续播目标会被新片的 Playing 事件消费 —— 轻则跳错位置("播放记录对不上"),
         //   重则目标超过新视频长度, seek 直接落到流尾触发假 EOF("一打开就提示已播完")。
@@ -1170,6 +1176,7 @@ public partial class PlayerWindow : FluentWindow
         nameof(_seekGraceUntil), nameof(_seekMuteSavedVolume), nameof(_isSeeking),
         nameof(_seekRebuildTried), nameof(_seekBounceSeenMs), nameof(_seekBounceAt),
         nameof(_seekIssuedAt), nameof(_lastSeekTargetMs), nameof(_resumeByStartTime), nameof(_restoreTvQualityPosition),
+        nameof(_seekRecoveryTarget), nameof(_seekMuxLookupInFlight), nameof(_lastStallRebuildHost), nameof(_stallResumeMs),
         nameof(_eofSeekRebuildTried), nameof(_progressDragStartValue),
         // ":start-time 定位没生效"的补救预算(2026-11-20): 属于"这一次重建"的态,
         // 换片必须复位, 否则下一条视频会少给一次兜底机会。
@@ -1547,7 +1554,7 @@ public partial class PlayerWindow : FluentWindow
     ///   分P 是同一个 bvid 切成几段, 换段只换 cid(见 SwitchToPageAsync),
     ///   所以这里用参数传, 不去改 _currentBvid —— 改了会把弹幕/历史/三连的归属整个搞错。
     /// </summary>
-    private async Task LoadVideoAsync(long cid = 0)
+    private async Task LoadVideoAsync(long cid = 0, long? retrySeekMs = null)
     {
         if (string.IsNullOrEmpty(_currentBvid)) return;
 
@@ -1621,7 +1628,7 @@ public partial class PlayerWindow : FluentWindow
             _ = LoadPlayerInfoAsync(gen);
 
             SetLoadingText("正在获取播放地址…");
-            // 默认请求 1080P(qn=80), B 站会按登录态/大会员返回实际可用的清晰度
+            // B 站按账号权限和视频提供的码流返回实际可用的清晰度。
             var (playOk, playErr, main, backups, durMs, qualities, actualQn, audioUrl, remux,
                  lastPlayMs, lastPlayCid, _, _) =
                 await Svc.Api.GetPlayUrlAsync(_currentBvid, _currentCid, _currentQn,
@@ -1656,7 +1663,9 @@ public partial class PlayerWindow : FluentWindow
             //   "太靠前"和"已经播到片尾"的无效进度。
             var resumePlan = Svc.PlaybackProgress.ChooseResume(
                 _currentBvid, _currentCid, durMs, lastPlayMs, lastPlayCid, Svc.Settings.AutoResume);
-            var resumeMs = resumePlan?.PosMs ?? 0;
+            var resumeMs = retrySeekMs ?? resumePlan?.PosMs ?? 0;
+            if (retrySeekMs.HasValue && durMs > 0)
+                resumeMs = Math.Clamp(resumeMs, 0, Math.Max(0, durMs - 500));
 
             // ---- 极短片(≤60s / ≤8MB): 先合流成本地文件再播; 其余一律远端双流直接起播 ----
             // 顺序: 已缓存 -> 直接播本地; 没缓存 -> 2.5 秒内下完就播本地; 下不动 -> 回落远端 DASH。
@@ -1749,10 +1758,12 @@ public partial class PlayerWindow : FluentWindow
             //   轻则"播放记录对不上", 重则 seek 到新片长度之外 → 假 EOF → 「已播完」。
             // ★ 用接口时长先判一次"这个位置还值不值得续": 不然 Toast 会说"已从 xx 继续播放",
             //   实际 Playing 里又因为片尾/越界被跳过 —— 用户看到的位置与提示对不上。
-            var resumeValid = resumePlan != null && resumeMs > 0 &&
-                              ResumePolicy.IsResumable(resumeMs, durMs);
+            var resumeValid = resumeMs > 0 &&
+                              (retrySeekMs.HasValue || (resumePlan != null && ResumePolicy.IsResumable(resumeMs, durMs)));
             _resumeAfterSwitchMs = resumeValid ? resumeMs : 0;
-            if (resumePlan != null)
+            if (retrySeekMs.HasValue)
+                WriteLibVLCDebug($"[Seek] 手动重试 pos={resumeMs}ms\n");
+            else if (resumePlan != null)
                 WriteLibVLCDebug(
                     $"[Resume] plan pos={resumeMs}ms source={resumePlan.Source} dur={durMs}ms " +
                     $"valid={resumeValid}\n");
@@ -1774,9 +1785,9 @@ public partial class PlayerWindow : FluentWindow
                 }
                 started = PlayMedia(BuildMedia(url, playAudio));
             }
-            if (started && resumeValid)
+            if (started && resumeValid && !retrySeekMs.HasValue && resumePlan != null)
             {
-                var prefix = resumePlan!.Source == ResumeSource.Cloud ? "已从 B 站进度 " : "已从上次进度 ";
+                var prefix = resumePlan.Source == ResumeSource.Cloud ? "已从 B 站进度 " : "已从上次进度 ";
                 Svc.Toast.Show(prefix + FormatClock(TimeSpan.FromMilliseconds(resumeMs)) + " 继续播放");
             }
             UpdateListenButtonState();
@@ -1863,7 +1874,7 @@ public partial class PlayerWindow : FluentWindow
     ///
     /// 本地路径必须走 FromPath: `new Uri("C:\...\x.mp4")` 会把盘符当成协议名, 抛 UriFormatException。
     /// </summary>
-    private Media BuildMedia(string url, string? audioUrl, long startMs = 0)
+    private Media BuildMedia(string url, string? audioUrl, long startMs = 0, bool recoveringStall = false)
     {
         // B站 CDN 校验 Referer 和 User-Agent
         var options = new List<string>
@@ -1948,7 +1959,7 @@ public partial class PlayerWindow : FluentWindow
                  : string.IsNullOrEmpty(audioUrl) ? BufferMediaKind.VodSingle
                  : BufferMediaKind.VodDash;
         var cachingMs = BufferPolicy.Resolve(kind, url, isShortVideo,
-            Svc.Settings.NetworkCachingMs, Svc.Settings.AutoBufferPolicy);
+            Svc.Settings.NetworkCachingMs, Svc.Settings.AutoBufferPolicy, recoveringStall);
         WriteLibVLCDebug($"[BufferPolicy] kind={kind} short={isShortVideo} nc={cachingMs}ms " +
                          $"auto={Svc.Settings.AutoBufferPolicy}\n");
         options.Add(":network-caching=" + cachingMs);

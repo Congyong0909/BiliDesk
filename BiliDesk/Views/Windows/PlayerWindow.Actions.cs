@@ -59,7 +59,13 @@ public partial class PlayerWindow : FluentWindow
         }
         // 直播失败要重连直播, 不能落回点播那条路(那时 _currentBvid 是空的)
         if (_isLive) _ = LoadLiveAsync(_liveRoomId);
-        else _ = LoadVideoAsync();
+        else
+        {
+            _seekMuxLookupInFlight = false;
+            _seekRebuildTried = _eofSeekRebuildTried = _startTimeRebuildRetried = false;
+            _rebuiltViaStartTime = false;
+            _ = LoadVideoAsync(_currentCid, _seekRecoveryTarget ?? (_stallPolicy.GaveUp ? _stallResumeMs : null));
+        }
     }
 
     // ------------------------------------------------------------ 按钮事件

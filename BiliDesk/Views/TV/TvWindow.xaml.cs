@@ -16,13 +16,14 @@ namespace BiliDesk.Views.TV;
 
 internal partial class TvWindow : Window
 {
-    private enum Section { Recommend, Popular, Following, History, Favorites, Search, Settings }
+    private enum Section { Recommend, Popular, Following, History, Favorites, WatchLater, Search, Settings }
 
     // These upstream view models subscribe to application-wide events.
     private static readonly HomeViewModel _home = new();
     private static readonly SearchViewModel _search = new(useDesktopPreferences: false);
     private readonly HistoryViewModel _history = new();
     private readonly FavoritesViewModel _favorites = new();
+    private readonly WatchLaterViewModel _watchLater = new();
     private readonly TvFollowing _following = new();
     private readonly Dictionary<Section, Button> _navigation = new();
     private readonly List<Button> _cardButtons = new();
@@ -33,6 +34,7 @@ internal partial class TvWindow : Window
     private bool _favoritesLoaded;
     private bool _historyLoaded;
     private bool _closed;
+    private long _wrapAllowedAt;
     private Screen _screen;
     internal bool ActivePlayer { get; private set; }
     internal TvTheme Theme { get; }
@@ -57,7 +59,7 @@ internal partial class TvWindow : Window
         foreach (var (section, label) in new[]
         {
             (Section.Recommend, "推荐"), (Section.Popular, "热门"), (Section.Following, "关注"), (Section.History, "历史"),
-            (Section.Favorites, "收藏"), (Section.Search, "搜索"), (Section.Settings, "设置")
+            (Section.Favorites, "收藏"), (Section.WatchLater, "稍后再看"), (Section.Search, "搜索"), (Section.Settings, "设置")
         })
         {
             Button button = AddButton(Navigation, label, () => OpenSectionAsync(section));
@@ -65,6 +67,7 @@ internal partial class TvWindow : Window
         }
         SourceInitialized += (_, _) => TvDisplay.Place(this, _screen, fullscreen: true);
         ContentScroll.SizeChanged += (_, _) => SizeCards();
+        ContentScroll.ScrollChanged += (_, _) => UpdateActionsVisibility();
         Loaded += OnLoaded;
         _cursor = new TvCursor(this);
         Closed += (_, _) => { _closed = true; _noticeTimer?.Stop(); _cursor.Dispose(); Theme.Dispose(); };
@@ -106,6 +109,7 @@ internal partial class TvWindow : Window
         ContentScroll.ScrollToTop();
         Choices.Children.Clear();
         Actions.Children.Clear();
+        Actions.Visibility = Visibility.Collapsed;
         RenderCards(Enumerable.Empty<Card>());
         SectionTitle.Visibility = Visibility.Collapsed;
         SearchPanel.Visibility = section == Section.Search ? Visibility.Visible : Visibility.Collapsed;
@@ -130,6 +134,9 @@ internal partial class TvWindow : Window
                 case Section.Favorites when Svc.Session.HasLogin && !_favoritesLoaded:
                     await ReloadFavoritesAsync();
                     break;
+                case Section.WatchLater when Svc.Session.HasLogin:
+                    await ReloadWatchLaterAsync();
+                    break;
                 case Section.Search:
                     await _home.EnsureHotSearchAsync();
                     break;
@@ -147,6 +154,19 @@ internal partial class TvWindow : Window
     {
         await _favorites.LoadAsync();
         _favoritesLoaded = true;
+    }
+
+    private async Task ReloadWatchLaterAsync()
+    {
+        await _watchLater.LoadAsync();
+        await FinishWatchLaterPageAsync();
+    }
+
+    private async Task FinishWatchLaterPageAsync()
+    {
+        // The desktop view model publishes the page in background dispatcher batches.
+        while (_watchLater.IsFilling && !_closed)
+            await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
     }
 
     private async Task LoadAsync(Func<Task> load, Func<UIElement?>? focusAfter = null)
@@ -187,6 +207,7 @@ internal partial class TvWindow : Window
             Section.Following => (Svc.Session.HasLogin ? _following.Videos : null, _following.Error),
             Section.History => (_history.Entries, _history.Error),
             Section.Favorites => (_favorites.Items, _favorites.Error),
+            Section.WatchLater => (Svc.Session.HasLogin ? _watchLater.Items : null, _watchLater.Error),
             Section.Search when _creator != null => (_creatorVideos, _creatorError),
             Section.Search when _search.IsUserSearch => (null, _search.Error),
             Section.Search => (_search.Results, _search.Error),
@@ -207,7 +228,7 @@ internal partial class TvWindow : Window
             return;
         }
 
-        if ((_section is Section.History or Section.Favorites or Section.Following) && !Svc.Session.HasLogin)
+        if ((_section is Section.History or Section.Favorites or Section.Following or Section.WatchLater) && !Svc.Session.HasLogin)
         {
             Status.Text = "扫码登录后查看此栏目。";
             AddButton(Choices, "扫码登录", LoginAsync);
@@ -246,6 +267,7 @@ internal partial class TvWindow : Window
             Section.Popular => _home.PopularHasMore && _cardButtons.Count > 0,
             Section.Following => _following.HasMore,
             Section.History => _history.HasMore && _cardButtons.Count > 0,
+            Section.WatchLater => _watchLater.HasMore,
             Section.Search when _creator != null => _creatorHasMore,
             Section.Search => _search.HasMore,
             _ => false
@@ -255,6 +277,21 @@ internal partial class TvWindow : Window
         if (canLoadMore && !retryNextPage) AddButton(Actions, "加载更多", LoadMoreAsync);
         if (!showSearch || !_search.IsIdle || !string.IsNullOrEmpty(_home.HotError))
             AddButton(Actions, string.IsNullOrWhiteSpace(error) ? "刷新" : "重试", retryNextPage ? LoadMoreAsync : RefreshAsync);
+        UpdateActionsVisibility();
+    }
+
+    private void UpdateActionsVisibility()
+    {
+        if (Actions.Children.Count == 0)
+        {
+            Actions.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        double rowHeight = _cardButtons.LastOrDefault()?.Height ?? 0;
+        double remaining = ContentScroll.ScrollableHeight - ContentScroll.VerticalOffset;
+        Actions.Visibility = Actions.IsKeyboardFocusWithin || remaining <= rowHeight * 2 + 16
+            ? Visibility.Visible : Visibility.Hidden;
     }
 
     private void AddAppearanceSettings()
@@ -299,10 +336,21 @@ internal partial class TvWindow : Window
 
     private void RenderCards(IEnumerable<Card> cards)
     {
-        Cards.Children.Clear();
-        _cardButtons.Clear();
-        foreach (Card card in cards)
+        var next = cards.ToList();
+        int retained = 0;
+        while (retained < Math.Min(next.Count, _cardButtons.Count) &&
+               ((Card)_cardButtons[retained].Content) with { CoverHeight = 0 } == next[retained])
+            retained++;
+
+        int removed = _cardButtons.Count - retained;
+        if (removed > 0)
         {
+            Cards.Children.RemoveRange(retained, removed);
+            _cardButtons.RemoveRange(retained, removed);
+        }
+        for (int i = retained; i < next.Count; i++)
+        {
+            var card = next[i];
             var button = new Button
             {
                 Content = card, ContentTemplate = (DataTemplate)FindResource(card.Video == null ? "UserCard" : "VideoCard"),
@@ -342,6 +390,7 @@ internal partial class TvWindow : Window
         Section.Following => () => _following.LoadAsync(reset: true),
         Section.History => ReloadHistoryAsync,
         Section.Favorites => ReloadFavoritesAsync,
+        Section.WatchLater => ReloadWatchLaterAsync,
         Section.Search when _creator != null => () => LoadCreatorAsync(reset: true),
         Section.Search when _search.IsIdle => _home.EnsureHotSearchAsync,
         Section.Search => _search.SearchAsync,
@@ -355,6 +404,7 @@ internal partial class TvWindow : Window
         {
             Section.Following => () => _following.LoadAsync(reset: false),
             Section.History => () => _history.LoadAsync(reset: false),
+            Section.WatchLater => () => { _watchLater.ShowNextPage(); return FinishWatchLaterPageAsync(); },
             Section.Search when _creator != null => () => LoadCreatorAsync(reset: false),
             Section.Search => _search.LoadMoreAsync,
             _ => _home.LoadMoreAsync
@@ -520,8 +570,8 @@ internal partial class TvWindow : Window
                 FocusElement(Choices.Children.OfType<Button>().LastOrDefault()
                     ?? (UIElement?)Suggestions.Children.OfType<Button>().LastOrDefault()
                     ?? (SearchPanel.IsVisible ? SearchBox : _navigation[_section]));
-            else if (args.Key == Key.Down && Actions.Children.OfType<Button>().FirstOrDefault() is { } action)
-                FocusElement(action);
+            else if (args.Key == Key.Down)
+                FocusFooter();
             args.Handled = true;
             return;
         }
@@ -531,8 +581,37 @@ internal partial class TvWindow : Window
             args.Handled = true;
             return;
         }
+        if (args.Key == Key.Up && current is Button top && _navigation.Values.Contains(top) && Actions.Children.Count > 0)
+        {
+            ContentScroll.ScrollToBottom();
+            FocusFooter();
+            args.Handled = true;
+            return;
+        }
+        if (current is Button footer && Actions.Children.Contains(footer))
+        {
+            if (args.Key == Key.Up && _cardButtons.LastOrDefault() is { } last)
+                FocusElement(last);
+            else if (args.Key == Key.Down && TvNavigation.CanWrapFromFooter(args.IsRepeat, Environment.TickCount64, _wrapAllowedAt))
+            {
+                ContentScroll.ScrollToTop();
+                FocusElement(_navigation[_section]);
+            }
+            else if (args.Key is Key.Left or Key.Right)
+                current.MoveFocus(new TraversalRequest(direction));
+            args.Handled = true;
+            return;
+        }
         if (!current.MoveFocus(new TraversalRequest(direction)) && args.Key == Key.Up)
             FocusElement(_navigation[_section]);
         args.Handled = true;
+    }
+
+    private void FocusFooter()
+    {
+        if (Actions.Children.OfType<Button>().FirstOrDefault() is not { } action) return;
+        Actions.Visibility = Visibility.Visible;
+        _wrapAllowedAt = Environment.TickCount64 + TvNavigation.FooterWrapDelayMs;
+        FocusElement(action);
     }
 }

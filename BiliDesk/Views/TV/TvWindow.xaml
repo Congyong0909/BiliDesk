@@ -42,6 +42,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
         <Grid Margin="0,0,0,13">
             <Grid.ColumnDefinitions>
@@ -70,9 +71,9 @@
                 <TextBlock x:Name="Status" Margin="5,10,5,12" FontSize="21" Foreground="{DynamicResource TvTextSecondary}"
                            TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
                 <WrapPanel x:Name="Cards" />
-                <WrapPanel x:Name="Actions" Margin="0,7,0,12" />
             </StackPanel>
         </ScrollViewer>
+        <WrapPanel x:Name="Actions" Grid.Row="2" Margin="0,7,0,0" Visibility="Collapsed" />
     </Grid>
     <Border x:Name="Notice" Visibility="Collapsed" IsHitTestVisible="False" HorizontalAlignment="Center"
             VerticalAlignment="Bottom" Margin="20,0,20,28" Padding="20,12" CornerRadius="9"

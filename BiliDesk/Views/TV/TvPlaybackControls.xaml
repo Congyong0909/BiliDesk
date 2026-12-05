@@ -24,7 +24,7 @@
                     <ProgressBar x:Name="Progress" Maximum="1000" Height="7" VerticalAlignment="Center"
                                  Background="{DynamicResource TvProgressTrack}" Foreground="{DynamicResource TvFocus}" IsHitTestVisible="False" />
                 </DockPanel>
-                <WrapPanel x:Name="Commands" />
+                <WrapPanel x:Name="Commands" Visibility="Collapsed" />
             </StackPanel>
         </Border>
     </StackPanel>

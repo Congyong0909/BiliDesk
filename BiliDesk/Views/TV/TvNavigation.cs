@@ -9,10 +9,14 @@ internal enum TvPlayerAction { SeekBack, SeekForward, VolumeUp, VolumeDown, Show
 
 internal static class TvNavigation
 {
+    internal const long FooterWrapDelayMs = 450;
+
+    internal static bool CanWrapFromFooter(bool repeat, long now, long allowedAt) => !repeat && now >= allowedAt;
+
     internal static TvPlayerAction PlayerAction(TvPlayerLayer layer, TvKey key) => (layer, key) switch
     {
-        (TvPlayerLayer.Hidden, TvKey.Left) => TvPlayerAction.SeekBack,
-        (TvPlayerLayer.Hidden, TvKey.Right) => TvPlayerAction.SeekForward,
+        (TvPlayerLayer.Hidden or TvPlayerLayer.Controls, TvKey.Left) => TvPlayerAction.SeekBack,
+        (TvPlayerLayer.Hidden or TvPlayerLayer.Controls, TvKey.Right) => TvPlayerAction.SeekForward,
         (TvPlayerLayer.Hidden, TvKey.Up) => TvPlayerAction.VolumeUp,
         (TvPlayerLayer.Hidden, TvKey.Down) => TvPlayerAction.VolumeDown,
         (TvPlayerLayer.Hidden, TvKey.Confirm) => TvPlayerAction.ShowControls,

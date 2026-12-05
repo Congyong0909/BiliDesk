@@ -61,12 +61,14 @@ public partial class PlayerWindow : FluentWindow
             }
             catch { /* 播放器已失效 */ }
             var finalProgress = finalProgressMs / 1000;
-            if (finalAid > 0 && finalCid > 0)
-                _ = Svc.HistorySync.ReportNowAsync(finalAid, finalCid, finalProgress);
-            // 本机进度也在 Stop() 之前抓取并落盘 —— 关窗后云端可能还要等一会儿,
-            // 本机记录是"下次打开立刻续上"的兜底。
-            Svc.PlaybackProgress.SaveNow(finalBvid, finalCid, finalProgressMs, finalLength,
-                _isLive, _isLocalPlayback);
+            // 尚未确认的跳转或失败后的 Time 可能是目标回执或 0，保留最后一次确认的进度。
+            if (_pendingSeekMs < 0 && !_seekRecoveryTarget.HasValue && !FailOverlay.IsVisible)
+            {
+                if (finalAid > 0 && finalCid > 0)
+                    _ = Svc.HistorySync.ReportNowAsync(finalAid, finalCid, finalProgress);
+                Svc.PlaybackProgress.SaveNow(finalBvid, finalCid, finalProgressMs, finalLength,
+                    _isLive, _isLocalPlayback);
+            }
 
             _closing = true;
             // 关闭后「播放页」按钮必须立刻收起(PlayerService 的 Closed 会再来一次兜底)。
@@ -393,15 +395,21 @@ public partial class PlayerWindow : FluentWindow
         catch { return -1; }
     }
 
-    /// <summary>原生日志(排查最近一次播放问题用, 见 WriteLibVLCDebug)</summary>
+    private static readonly object PlaybackLogGate = new();
+
+    /// <summary>保留当前和上一份播放日志，便于按时间定位跨会话的问题。</summary>
     private static void WriteLibVLCDebug(string content)
     {
         try
         {
-            var path = Path.Combine(AppPaths.DataDir, "vlc-debug.txt");
-            var f = new FileInfo(path);
-            if (f.Exists && f.Length > 256 * 1024) f.Delete();
-            File.AppendAllText(path, content);
+            lock (PlaybackLogGate)
+            {
+                var path = Path.Combine(AppPaths.DataDir, "vlc-debug.txt");
+                var f = new FileInfo(path);
+                if (f.Exists && f.Length > 1024 * 1024)
+                    File.Move(path, Path.Combine(AppPaths.DataDir, "vlc-debug.previous.txt"), overwrite: true);
+                File.AppendAllText(path, $"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff zzz}] {content.TrimStart('\r', '\n')}");
+            }
         }
         catch { /* 静默 */ }
     }

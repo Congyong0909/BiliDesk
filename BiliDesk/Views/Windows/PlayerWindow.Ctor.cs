@@ -265,6 +265,13 @@ public partial class PlayerWindow : FluentWindow
             var effectiveLength = 0L;
             try { effectiveLength = _mp.Length; } catch { /* 原生对象可能已失效 */ }
             if (effectiveLength <= 0) effectiveLength = _totalMs;
+            bool restoringSeek = _seekRecoveryTarget.HasValue && resumeTarget > 0;
+
+            if (restoringSeek && effectiveLength <= 0)
+            {
+                FailSeekRecovery(resumeTarget);
+                return;
+            }
 
             if (resumeTarget > 0 && effectiveLength <= 0)
             {
@@ -274,7 +281,8 @@ public partial class PlayerWindow : FluentWindow
                 resumeTarget = 0;
             }
             // 电视画质切换恢复同一次播放的位置，包括片头不足 5 秒的进度。
-            else if (resumeTarget > 0 && !restoreTvQualityPosition && !ResumePolicy.IsResumable(resumeTarget, effectiveLength))
+            else if (resumeTarget > 0 && !restoreTvQualityPosition && !restoringSeek &&
+                     !ResumePolicy.IsResumable(resumeTarget, effectiveLength))
             {
                 // 已经到片尾/越界: 当作看完, 从头播。绝不 seek 进尾部 —— 那正是假 EOF 的来源。
                 WriteLibVLCDebug(
@@ -285,7 +293,9 @@ public partial class PlayerWindow : FluentWindow
             }
             else if (resumeTarget > 0)
             {
-                var clamped = ResumePolicy.ClampResumeMs(resumeTarget, effectiveLength);
+                var clamped = restoringSeek
+                    ? Math.Clamp(resumeTarget, 0, Math.Max(0, effectiveLength - 500))
+                    : ResumePolicy.ClampResumeMs(resumeTarget, effectiveLength);
                 if (clamped != resumeTarget)
                 {
                     WriteLibVLCDebug(
@@ -367,6 +377,12 @@ public partial class PlayerWindow : FluentWindow
         {
             if (_closing || epoch != _mediaEpoch) return;
             if (TryRestoreTvDolby(epoch)) return;
+            if (_seekMuxLookupInFlight) return;
+            if (_seekRecoveryTarget is { } target)
+            {
+                FailSeekRecovery(target);
+                return;
+            }
             // 诊断: 把出错时正在播的 URL 也写进 debug 文件
             WriteLibVLCDebug(
                 $"\n[EncounteredError] bvid={_currentBvid} cid={_currentCid} lastUrl={_lastPlayUrl}\n");
