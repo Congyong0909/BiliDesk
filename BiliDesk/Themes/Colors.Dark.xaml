@@ -17,6 +17,9 @@
          用途与取舍见 Colors.Light.xaml 的同名注释。 -->
     <SolidColorBrush x:Key="FrostedPanelBrush" Color="#2E2E2E" />
     <SolidColorBrush x:Key="CardBorderBrush" Color="#14FFFFFF" />
+    <!-- 吸顶胶囊 Tab 栏的描边(2026-12-10): 取值与浅色主题的 #33000000 同一档(20%),
+         深色下用白色压亮, 胶囊才不会和 #2E2E2E 的底糊在一起。说明见 Colors.Light.xaml。 -->
+    <SolidColorBrush x:Key="TabCapsuleBorderBrush" Color="#33FFFFFF" />
     <!-- 悬停时的描边(深色主题往亮的一档走) -->
     <SolidColorBrush x:Key="DividerBrush" Color="#14FFFFFF" />
 
@@ -58,9 +61,15 @@
     <SolidColorBrush x:Key="InputBackgroundBrush" Color="#8C323232" />
     <SolidColorBrush x:Key="InputBorderBrush" Color="#26FFFFFF" />
 
+    <!-- 分集列表左上角的「集序号」胶囊底色(2026-11-28 起只剩它还用这个键:
+         视频卡片的播放量/时长角标已改成纯白文字 + CoverBottomScrimBrush)。
+         它不在封面底部、没有渐变衬托, 去掉底就压不住浅色画面。 -->
     <SolidColorBrush x:Key="DurationBadgeBackgroundBrush" Color="#CC000000" />
     <SolidColorBrush x:Key="ToastBackgroundBrush" Color="#F02C2C2C" />
     <SolidColorBrush x:Key="ToastBorderBrush" Color="#33FFFFFF" />
+    <!-- 底部加载小窗口: 深色主题用半透明深底 + 浅色文字。 -->
+    <SolidColorBrush x:Key="LoadingCardBackgroundBrush" Color="#E61D1D22" />
+    <SolidColorBrush x:Key="LoadingCardBorderBrush" Color="#33FFFFFF" />
     <SolidColorBrush x:Key="InfoBarBackgroundBrush" Color="#D92E2E2E" />
     <SolidColorBrush x:Key="PlaceholderBrush" Color="#14FFFFFF" />
 

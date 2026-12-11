@@ -11,20 +11,41 @@ namespace BiliDesk.Views.TV;
 
 internal partial class TvPlaybackControls : UserControl
 {
-    internal sealed record Entry(string Label, Action Run, bool Current = false);
+    internal sealed record Entry(string Label, Action Run, bool Current = false, Action? Hold = null);
 
     private Button? _commandFocus;
+    private Button? _lastCommandFocus;
     private Button? _menuFocus;
     private readonly TextBlock _timeSource;
     private readonly Slider _progressSource;
     private readonly DispatcherTimer _seekProgressTimer = new() { Interval = TimeSpan.FromSeconds(2) };
     private bool _previewingSeek;
+    private Button? _holdButton;
+    private bool _holdKeyboard;
+    private bool _holdTriggered;
+    private long _holdStartedAt;
+    private const int HoldMs = 2000;
+    private readonly DispatcherTimer _holdTimer = new() { Interval = TimeSpan.FromMilliseconds(HoldMs) };
 
     internal TvPlaybackControls(TextBlock time, Slider progress)
     {
         InitializeComponent();
         _timeSource = time;
         _progressSource = progress;
+        ProgressFocus.GotKeyboardFocus += (_, _) => SelectCommand(ProgressFocus);
+        _holdTimer.Tick += (_, _) =>
+        {
+            _holdTimer.Stop();
+            if (_holdButton != SelectedButton || _holdButton?.Tag is not Entry { Hold: { } action }) return;
+            if (_holdKeyboard ? !Keyboard.IsKeyDown(Key.Enter)
+                : Mouse.LeftButton != MouseButtonState.Pressed || !_holdButton.IsMouseOver)
+            {
+                CancelHold();
+                return;
+            }
+            _holdTriggered = true;
+            action();
+        };
         BindPlaybackProgress();
         _seekProgressTimer.Tick += (_, _) =>
         {
@@ -36,6 +57,9 @@ internal partial class TvPlaybackControls : UserControl
 
     internal TvPlayerLayer Layer => Commands.Visibility != Visibility.Visible ? TvPlayerLayer.Hidden
         : Menu.Visibility == Visibility.Visible ? TvPlayerLayer.Menu : TvPlayerLayer.Controls;
+
+    internal bool IsProgressFocused => _commandFocus == ProgressFocus;
+    private Button? SelectedButton => Layer == TvPlayerLayer.Menu ? _menuFocus : _commandFocus;
 
     private void BindPlaybackProgress()
     {
@@ -65,20 +89,23 @@ internal partial class TvPlaybackControls : UserControl
         _seekProgressTimer.Stop();
         Visibility = Visibility.Visible;
         Commands.Visibility = Visibility.Visible;
-        _commandFocus = Fill(Commands, entries, out _);
-        Highlight(_commandFocus);
+        if (Fill(Commands, entries, out _) is { } first) SelectCommand(first);
     }
 
     internal void Hide()
     {
+        CancelHold();
         CloseMenu();
         _seekProgressTimer.Stop();
+        _commandFocus?.ClearValue(Control.BorderBrushProperty);
+        _commandFocus = _lastCommandFocus = null;
         Commands.Visibility = Visibility.Collapsed;
         Visibility = Visibility.Collapsed;
     }
 
     internal void OpenMenu(IEnumerable<Entry> entries)
     {
+        CancelHold();
         Menu.Visibility = Visibility.Visible;
         Button? first = Fill(Options, entries, out Button? current);
         _menuFocus = current ?? first;
@@ -96,26 +123,97 @@ internal partial class TvPlaybackControls : UserControl
 
     internal void Move(TvKey key)
     {
-        bool menu = Layer == TvPlayerLayer.Menu;
-        Panel panel = menu ? Options : Commands;
-        var children = panel.Children;
-        Button? selected = menu ? _menuFocus : _commandFocus;
-        int index = selected == null ? -1 : children.IndexOf(selected);
+        if (Layer == TvPlayerLayer.Controls)
+        {
+            MoveCommandFocus(key);
+            return;
+        }
+
+        var children = Options.Children;
+        int index = _menuFocus == null ? -1 : children.IndexOf(_menuFocus);
         if (index < 0) return;
         int step = key is TvKey.Left or TvKey.Up ? -1 : 1;
         int next = Math.Clamp(index + step, 0, children.Count - 1);
         if (next == index) return;
-        selected!.ClearValue(Control.BorderBrushProperty);
-        var target = (Button)children[next];
-        if (menu) _menuFocus = target;
-        else _commandFocus = target;
-        Highlight(target);
+        _menuFocus!.ClearValue(Control.BorderBrushProperty);
+        _menuFocus = (Button)children[next];
+        Highlight(_menuFocus);
+    }
+
+    private void MoveCommandFocus(TvKey key)
+    {
+        if (_commandFocus == null) return;
+        if (IsProgressFocused)
+        {
+            if (key == TvKey.Down && _lastCommandFocus is { } command) SelectCommand(command);
+            return;
+        }
+
+        var direction = key switch
+        {
+            TvKey.Left => FocusNavigationDirection.Left,
+            TvKey.Right => FocusNavigationDirection.Right,
+            TvKey.Up => FocusNavigationDirection.Up,
+            _ => FocusNavigationDirection.Down
+        };
+        if (_commandFocus.PredictFocus(direction) is Button candidate && Commands.Children.Contains(candidate))
+            SelectCommand(candidate);
+        else if (key == TvKey.Up)
+            SelectCommand(ProgressFocus);
+    }
+
+    private void SelectCommand(Button button)
+    {
+        if (Layer != TvPlayerLayer.Controls || ReferenceEquals(button, _commandFocus)) return;
+        CancelHold();
+        _commandFocus?.ClearValue(Control.BorderBrushProperty);
+        _commandFocus = button;
+        if (!IsProgressFocused) _lastCommandFocus = button;
+        Highlight(button);
     }
 
     internal void Invoke()
     {
-        Button? selection = Layer == TvPlayerLayer.Menu ? _menuFocus : _commandFocus;
-        if (selection?.Tag is Entry entry) entry.Run();
+        if (SelectedButton?.Tag is Entry entry) entry.Run();
+    }
+
+    internal bool PressConfirm(bool repeat)
+    {
+        if (SelectedButton is not { Tag: Entry { Hold: not null } } button) return false;
+        if (!repeat) BeginHold(button, keyboard: true);
+        return true;
+    }
+
+    internal void ReleaseConfirm()
+    {
+        if (_holdKeyboard) FinishHold(runClick: true);
+    }
+
+    private void BeginHold(Button button, bool keyboard)
+    {
+        CancelHold();
+        _holdButton = button;
+        _holdKeyboard = keyboard;
+        _holdStartedAt = Environment.TickCount64;
+        _holdTimer.Start();
+    }
+
+    internal void CancelHold() => FinishHold(runClick: false);
+
+    private void FinishHold(bool runClick)
+    {
+        _holdTimer.Stop();
+        var button = _holdButton;
+        bool invoke = runClick && !_holdTriggered && button == SelectedButton;
+        bool longPress = Environment.TickCount64 - _holdStartedAt >= HoldMs;
+        _holdButton = null;
+        _holdKeyboard = _holdTriggered = false;
+        if (button?.IsMouseCaptured == true) button.ReleaseMouseCapture();
+        if (invoke && button?.Tag is Entry entry)
+        {
+            if (longPress && entry.Hold is { } hold) hold();
+            else entry.Run();
+        }
     }
 
     internal void UpdateLabel(int index, string label)
@@ -138,14 +236,29 @@ internal partial class TvPlaybackControls : UserControl
             item.Click += (_, _) =>
             {
                 if (panel == Options) { _menuFocus = item; }
-                else if (!ReferenceEquals(item, _commandFocus))
-                {
-                    _commandFocus?.ClearValue(Control.BorderBrushProperty);
-                    _commandFocus = item;
-                    Highlight(item);
-                }
+                else SelectCommand(item);
                 entry.Run();
             };
+            if (panel == Commands) item.GotKeyboardFocus += (_, _) => SelectCommand(item);
+            if (entry.Hold != null)
+            {
+                item.ToolTip = "短按点赞，长按 2 秒一键三连";
+                item.PreviewMouseLeftButtonDown += (_, args) =>
+                {
+                    SelectCommand(item);
+                    if (_commandFocus != item) return;
+                    BeginHold(item, keyboard: false);
+                    if (!item.CaptureMouse()) { CancelHold(); return; }
+                    args.Handled = true;
+                };
+                item.PreviewMouseLeftButtonUp += (_, args) =>
+                {
+                    if (_holdButton != item || _holdKeyboard) return;
+                    FinishHold(runClick: item.IsMouseOver);
+                    args.Handled = true;
+                };
+                item.LostMouseCapture += (_, _) => { if (_holdButton == item) CancelHold(); };
+            }
             panel.Children.Add(item);
             if (entry.Current) current = item;
         }
@@ -156,6 +269,7 @@ internal partial class TvPlaybackControls : UserControl
     {
         if (button == null) return;
         button.SetResourceReference(Control.BorderBrushProperty, "TvFocus");
+        if (button.IsKeyboardFocused) return;
         Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
         {
             if (!button.IsVisible || button != (Layer == TvPlayerLayer.Menu ? _menuFocus : _commandFocus)) return;

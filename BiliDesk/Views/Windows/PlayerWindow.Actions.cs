@@ -82,13 +82,22 @@ public partial class PlayerWindow : FluentWindow
         if (BtnFollow != null) BtnFollow.IsEnabled = canInteract && _ownerMid > 0;
         // 评论输入框的可用性跟着同一套前提走(已登录 + 在线点播)
         UpdateCommentComposer();
+        // 直播弹幕发送区同理: 登录态变化时立即刷新输入框/按钮
+        UpdateLiveDanmakuComposer();
     }
+
+    private bool _likeRequestInFlight;
+    private int _likeStateRevision;
 
     /// <summary>查询当前视频是否已点赞, 用于按钮状态切换</summary>
     private async Task RefreshLikeStateAsync()
     {
-        if (_aid <= 0 || !Svc.Session.HasLogin) return;
+        if (_aid <= 0 || !Svc.Session.HasLogin || _likeRequestInFlight || _tripleComboBusy) return;
+        var generation = _loadGen;
+        var revision = _likeStateRevision;
+        var account = Svc.Session.Current.DedeUserID;
         var (ok, _, liked) = await Svc.Api.HasLikedAsync(_aid);
+        if (_closing || generation != _loadGen || revision != _likeStateRevision || account != Svc.Session.Current.DedeUserID) return;
         // 查不到就保持原状(别把按钮图标刷成"未赞"), 但把原因记一笔便于排查
         if (!ok) WriteLibVLCDebug($"\n[HasLiked] 查询失败 aid={_aid}\n");
         else _isLiked = liked;
@@ -108,7 +117,11 @@ public partial class PlayerWindow : FluentWindow
     private async Task RefreshCoinStateAsync()
     {
         if (_aid <= 0 || !Svc.Session.HasLogin || _isLocalPlayback || _isLive) return;
+        var generation = _loadGen;
+        var revision = _likeStateRevision;
+        var account = Svc.Session.Current.DedeUserID;
         var (ok, _, coins) = await Svc.Api.GetCoinCountAsync(_aid);
+        if (_closing || generation != _loadGen || revision != _likeStateRevision || account != Svc.Session.Current.DedeUserID) return;
         if (!ok) { WriteLibVLCDebug($"\n[Coined] 查询失败 aid={_aid}\n"); return; }
         _isCoined = coins > 0;
         if (!_closing) UpdateActionCounts();
@@ -122,29 +135,64 @@ public partial class PlayerWindow : FluentWindow
         if (_tripleComboAt != 0 && Environment.TickCount64 - _tripleComboAt < 1500) return;
         // ★ 长按中途松手(超过点击阈值、但没到 2 秒): 只取消长按, 不点赞。
         if (ConsumeLikePressCancel()) return;
-        if (!Svc.Session.HasLogin) { Svc.Toast.Show("点赞需要先登录"); return; }
-        if (string.IsNullOrEmpty(_currentBvid)) return;
-        // 按当前状态切换: 已赞 -> 取消, 未赞 -> 点赞
-        var (ok, err) = await Svc.Api.LikeVideoAsync(_currentBvid, !_isLiked);
-        if (ok)
+        await SetVideoLikedAsync(!_isLiked);
+    }
+
+    private async Task SetVideoLikedAsync(bool liked, bool automatic = false)
+    {
+        if (_closing || _likeRequestInFlight || _tripleComboBusy) return;
+        if (!Svc.Session.HasLogin) { if (!automatic) OnToast("点赞需要先登录"); return; }
+        if (_loadRunning || _aid <= 0 || string.IsNullOrEmpty(_currentBvid) || _isLive || _isLocalPlayback) return;
+        if (!automatic) SuppressTvAutoLike();
+        if (_isLiked == liked) return;
+
+        var generation = _loadGen;
+        var account = Svc.Session.Current.DedeUserID;
+        var bvid = _currentBvid;
+        var aid = _aid;
+        bool IsCurrent() => !_closing && generation == _loadGen && account == Svc.Session.Current.DedeUserID;
+        _likeRequestInFlight = true;
+        _likeStateRevision++;
+        try
         {
-            _isLiked = !_isLiked;
-            _likeCount = Math.Max(0, _likeCount + (_isLiked ? 1 : -1));
+            if (automatic)
+            {
+                var (checkedState, _, alreadyLiked) = await Svc.Api.HasLikedAsync(aid);
+                if (!IsCurrent() || !Svc.Settings.TvAutoLike) return;
+                if (checkedState && alreadyLiked)
+                {
+                    _isLiked = true;
+                    UpdateActionCounts();
+                    return;
+                }
+            }
+
+            var (ok, err) = await Svc.Api.LikeVideoAsync(bvid, liked);
+            if (!IsCurrent()) return;
+            if (!ok)
+            {
+                var msg = err ?? "未知错误";
+                if (automatic) WriteLibVLCDebug($"[TvAutoLike] 点赞失败 aid={aid}\n");
+                else OnToast(msg.StartsWith("B 站风控", StringComparison.Ordinal) ? msg : "操作失败: " + msg);
+                return;
+            }
+
+            _isLiked = liked;
+            _likeCount = Math.Max(0, _likeCount + (liked ? 1 : -1));
             UpdateActionCounts();
-            // 弹一下(设计稿 v4: 点赞是全栏最高频的动作, 反馈比别的按钮重一档)
-            PlayActionPop(LikeIconBox);
-            // 取消点赞后锁住 hover 预览: 否则鼠标还停在按钮上, 它会当场又变红
-            if (!_isLiked) LockActionHoverPreview();
-            Svc.Toast.Show(_isLiked ? "点赞成功" : "已取消点赞");
+            if (!IsTvPresentation) PlayActionPop(LikeIconBox);
+            if (!liked) LockActionHoverPreview();
+            OnToast(automatic ? "已自动点赞" : liked ? "点赞成功" : "已取消点赞");
         }
-        else
+        catch (Exception ex)
         {
-            // ★ 风控提示已经是一整句可照做的指引(见 ApiClient.FriendlyRiskMessage),
-            //   再套一层"操作失败: "只会把话拉长、把重点埋掉。这里按前缀判断, 只在
-            //   普通错误上加动作名。
-            var m = err ?? "未知错误";
-            Svc.Toast.Show(m.StartsWith("B 站风控", StringComparison.Ordinal)
-                ? m : "操作失败: " + m);
+            App.ReportError(ex);
+            if (!automatic && IsCurrent()) OnToast("点赞操作失败");
+        }
+        finally
+        {
+            _likeRequestInFlight = false;
+            if (!_closing && generation != _loadGen) _ = RefreshLikeStateAsync();
         }
     }
 
@@ -571,9 +619,9 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private async Task RunTripleComboAsync()
     {
-        if (_closing || _tripleComboBusy) return;
-        if (!Svc.Session.HasLogin) { Svc.Toast.Show("三连需要先登录"); return; }
-        if (string.IsNullOrEmpty(_currentBvid) || _aid <= 0 || _isLocalPlayback || _isLive)
+        if (_closing || _tripleComboBusy || _likeRequestInFlight) return;
+        if (!Svc.Session.HasLogin) { OnToast("三连需要先登录"); return; }
+        if (_loadRunning || string.IsNullOrEmpty(_currentBvid) || _aid <= 0 || _isLocalPlayback || _isLive)
         {
             Svc.Toast.Show("当前内容不支持三连");
             return;
@@ -584,49 +632,69 @@ public partial class PlayerWindow : FluentWindow
             return;
         }
 
+        SuppressTvAutoLike();
+        var generation = _loadGen;
+        var account = Svc.Session.Current.DedeUserID;
+        var bvid = _currentBvid;
+        var aid = _aid;
+        bool IsCurrent() => !_closing && generation == _loadGen && account == Svc.Session.Current.DedeUserID;
         _tripleComboBusy = true;
+        _likeStateRevision++;
         try
         {
-            Svc.Toast.Show("一键三连中…");
+            OnToast("一键三连中…");
             string? firstErr = null;
 
             // 1) 点赞
             if (!_isLiked)
             {
-                var (ok, err) = await Svc.Api.LikeVideoAsync(_currentBvid, true);
+                var (ok, err) = await Svc.Api.LikeVideoAsync(bvid, true);
+                if (!IsCurrent()) return;
                 if (ok)
                 {
                     _isLiked = true;
                     _likeCount = Math.Max(0, _likeCount + 1);
                     // 弹跳与换色由 PlayTripleComboShowAsync 统一负责, 这里不再重复
                 }
-                else firstErr ??= err;
+                else firstErr ??= err ?? "点赞失败";
             }
 
             // 2) 投币 2 枚(官方三连的默认枚数; 已投过就跳过 —— 单稿件上限就是 2 枚)
-            if (!_isCoined)
+            bool canCoin = !_isCoined;
+            if (canCoin && IsTvPresentation)
+            {
+                var (known, err, existingCoins) = await Svc.Api.GetCoinCountAsync(aid);
+                if (!IsCurrent()) return;
+                if (known) _isCoined = existingCoins > 0;
+                else firstErr ??= err ?? "无法确认投币状态";
+                canCoin = known && !_isCoined;
+            }
+            if (canCoin)
             {
                 var coinCount = 2;
-                var (ok, err) = await Svc.Api.CoinVideoAsync(_aid, 2, _currentBvid);
+                var (ok, err) = await Svc.Api.CoinVideoAsync(aid, 2, bvid);
+                if (!IsCurrent()) return;
                 // ★ 有些稿件(活动稿/特殊稿)只允许投 1 枚, 服务端回 "非法的投币数量";
                 //   三连的语义是"投币", 枚数不是重点 —— 降级到 1 枚再试一次, 成功就照常继续。
                 if (!ok && err != null && err.Contains("数量", StringComparison.Ordinal))
                 {
                     coinCount = 1;
-                    (ok, err) = await Svc.Api.CoinVideoAsync(_aid, 1, _currentBvid);
+                    (ok, err) = await Svc.Api.CoinVideoAsync(aid, 1, bvid);
+                    if (!IsCurrent()) return;
                 }
                 if (ok)
                 {
                     _isCoined = true;
                     _coinCount += coinCount;
                 }
-                else firstErr ??= err;
+                else firstErr ??= err ?? "投币失败";
             }
 
             // 3) 收藏到默认收藏夹
             if (!_isFavorited)
             {
-                var (ok, err, folders) = await Svc.Api.GetVideoFavFoldersAsync(_aid);
+                var (ok, err, folders) = await Svc.Api.GetVideoFavFoldersAsync(aid);
+                if (!IsCurrent()) return;
                 if (ok && folders is { Count: > 0 })
                 {
                     var target = folders.FirstOrDefault(f => f.HasVideo)
@@ -639,31 +707,33 @@ public partial class PlayerWindow : FluentWindow
                     }
                     else
                     {
-                        var (ok2, err2) = await Svc.Api.DealFavoriteAsync(_aid, addIds: new[] { target.Id });
+                        var (ok2, err2) = await Svc.Api.DealFavoriteAsync(aid, addIds: new[] { target.Id });
+                        if (!IsCurrent()) return;
                         if (ok2)
                         {
                             _isFavorited = true;
                         }
-                        else firstErr ??= err2;
+                        else firstErr ??= err2 ?? "收藏失败";
                     }
                 }
-                else firstErr ??= err;
+                else firstErr ??= err ?? "没有可用的收藏夹";
             }
 
             if (_closing) return;
             UpdateActionCounts();
-            Svc.Toast.Show(firstErr == null ? "一键三连成功" : "三连未完成: " + firstErr);
+            OnToast(firstErr == null ? "一键三连成功" : "三连未完成: " + firstErr);
         }
         catch (Exception ex)
         {
             App.ReportError(ex);
-            Svc.Toast.Show("三连失败: " + ex.Message);
+            if (IsCurrent()) OnToast("三连失败: " + ex.Message);
         }
         finally
         {
             // 进度条与徽章的收尾交给 PlayTripleComboShowAsync(它要保证演出时长),
             // 这里只释放并发闸。
             _tripleComboBusy = false;
+            if (!_closing && generation != _loadGen) _ = RefreshLikeStateAsync();
         }
     }
 
@@ -741,6 +811,7 @@ public partial class PlayerWindow : FluentWindow
         CoinLabel.Text = VideoItem.FormatCount(_coinCount);
         FavLabel.Text = VideoItem.FormatCount(_favCount);
         ApplyActionVisual(BtnLike, _isLiked, ActionLikeColor);
+        _tvPlayback?.UpdateLabel(TvLikeCommand, TvLikeLabel);
         ApplyActionVisual(BtnFavorite, _isFavorited, ActionSaveColor);
         ApplyActionVisual(BtnWatchLater, _isInWatchLater, ActionSaveColor);
         // 「稍后再看」的两层文字随点亮态互换(稍后再看 ↔ 已添加)。
@@ -758,6 +829,11 @@ public partial class PlayerWindow : FluentWindow
         ApplyActionVisual(BtnCoin, _isCoined, ActionCoinColor);
         ApplyActionVisual(BtnShare, false, ActionNeutralColor);
         ApplyActionVisual(BtnCache, _cacheDownloaded, ActionDownloadColor);
+
+        // 播完页的同一组动作(重播/点赞/投币/收藏/分享)跟着一起刷:
+        // 这是全站唯一的"点亮态出口", 从这里往结束页抄一份, 就不会出现
+        // "右栏点亮了、结束页还是灰的"(见 PlayerWindow.EndPage.cs)。
+        if (_endPageVisible) SyncEndPageActions();
     }
 
     /// <summary>当前这条视频是否已下载完成(只用于下载按钮的绿色终态)</summary>

@@ -18,12 +18,18 @@
         </Border>
         <Border Padding="15" CornerRadius="10" Background="{DynamicResource TvPanel}">
             <StackPanel>
-                <DockPanel LastChildFill="True" Margin="4,0,4,5">
-                    <TextBlock x:Name="Clock" DockPanel.Dock="Right" Foreground="{DynamicResource TvText}"
-                               FontSize="19" Margin="14,0,0,0" />
-                    <ProgressBar x:Name="Progress" Maximum="1000" Height="7" VerticalAlignment="Center"
-                                 Background="{DynamicResource TvProgressTrack}" Foreground="{DynamicResource TvFocus}" IsHitTestVisible="False" />
-                </DockPanel>
+                <Button x:Name="ProgressFocus" Style="{StaticResource TvButton}" Background="Transparent"
+                        HorizontalContentAlignment="Stretch" Padding="8,4" Margin="4,0,4,2" MinHeight="0"
+                        Focusable="{Binding IsVisible, ElementName=Commands}"
+                        IsHitTestVisible="{Binding IsVisible, ElementName=Commands}"
+                        AutomationProperties.Name="播放进度" AutomationProperties.HelpText="按左右键调整播放进度">
+                    <DockPanel LastChildFill="True">
+                        <TextBlock x:Name="Clock" DockPanel.Dock="Right" Foreground="{DynamicResource TvText}"
+                                   FontSize="{DynamicResource Fs190}" Margin="14,0,0,0" />
+                        <ProgressBar x:Name="Progress" Maximum="1000" Height="7" VerticalAlignment="Center"
+                                     Background="{DynamicResource TvProgressTrack}" Foreground="{DynamicResource TvFocus}" IsHitTestVisible="False" />
+                    </DockPanel>
+                </Button>
                 <WrapPanel x:Name="Commands" Visibility="Collapsed" />
             </StackPanel>
         </Border>

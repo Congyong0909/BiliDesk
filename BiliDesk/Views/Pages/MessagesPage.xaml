@@ -10,9 +10,8 @@
             对齐官方 message.bilibili.com 的消息: 四个**纯文字**标签, 选中项变强调色,
             没有药丸底、也没有下划线(截图里两者都没有)。
 
-            ★ 为什么不用现成的 UnderlineTabStyle / SegmentTabStyle:
-              前者底部带一根 20px 短横线, 后者是一整条灰色轨道 + 滑动药丸 —— 两者都会
-              让"四个标签"看起来比官方那个更重。这里只要文字本身的变化。
+            ★ 为什么不用现成的 UnderlineTabStyle: 它底部带一根 20px 短横线,
+              会让"四个标签"看起来比官方那个更重。这里只要文字本身的变化。
             ★ 未选中是次级灰、悬停变主文字色、选中变强调色 —— 与官方一致的三级层次。
             ★ 徽标(未读数)是标签内部的一个小圆角块, 所以 ContentPresenter 里必须能放
               StackPanel 而不是只放字符串; 下面 ContentPresenter.Resources 里挡掉全局
@@ -20,7 +19,7 @@
         -->
         <Style x:Key="MsgTabStyle" TargetType="RadioButton">
             <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
-            <Setter Property="FontSize" Value="15" />
+            <Setter Property="FontSize" Value="{DynamicResource Fs150}" />
             <Setter Property="Padding" Value="0,4" />
             <Setter Property="Cursor" Value="Hand" />
             <Setter Property="FocusVisualStyle" Value="{x:Null}" />
@@ -58,7 +57,7 @@
                                     Visibility="{Binding Tag, RelativeSource={RelativeSource TemplatedParent},
                                                  Converter={StaticResource CountToVis}}">
                                 <TextBlock Text="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}"
-                                           FontSize="10"
+                                           FontSize="{DynamicResource Fs100}"
                                            Foreground="{DynamicResource TextOnAccentBrush}"
                                            HorizontalAlignment="Center" VerticalAlignment="Center" />
                             </Border>
@@ -83,7 +82,7 @@
         <Style x:Key="MsgToolButtonStyle" TargetType="Button" BasedOn="{StaticResource IconButtonStyle}">
             <Setter Property="Width" Value="34" />
             <Setter Property="Height" Value="34" />
-            <Setter Property="FontSize" Value="16" />
+            <Setter Property="FontSize" Value="{DynamicResource Fs160}" />
             <Setter Property="Margin" Value="0,0,4,0" />
         </Style>
 
@@ -142,12 +141,12 @@
             <!-- 返回 + 刷新: 右上角贴底, 让开窗口按钮 -->
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Bottom">
                 <Button Style="{StaticResource SubtleButtonStyle}" Click="OnBackClick"
-                        Padding="10,6" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0"
-                        ToolTip="返回首页">
+                        Padding="10,6" FontSize="{DynamicResource Fs130}" VerticalAlignment="Center" Margin="0,0,8,0"
+                        ToolTip="返回上一级">
                     <StackPanel Orientation="Horizontal">
                         <TextBlock Text="&#xE80F;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
                                    FontSize="13" VerticalAlignment="Center" />
-                        <TextBlock Text="返回" Margin="6,0,0,0" FontSize="13" VerticalAlignment="Center" />
+                        <TextBlock Text="返回" Margin="6,0,0,0" FontSize="{DynamicResource Fs130}" VerticalAlignment="Center" />
                     </StackPanel>
                 </Button>
                 <Button Style="{StaticResource IconButtonStyle}" VerticalAlignment="Center"
@@ -187,7 +186,7 @@
                 <TextBlock Text="&#xE8BD;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
                            FontSize="40" Foreground="{DynamicResource TextTertiaryBrush}"
                            HorizontalAlignment="Center" />
-                <TextBlock Text="{Binding Error}" Margin="0,14,0,0" FontSize="13" TextWrapping="Wrap"
+                <TextBlock Text="{Binding Error}" Margin="0,14,0,0" FontSize="{DynamicResource Fs130}" TextWrapping="Wrap" LineHeight="{DynamicResource Lh200}"
                            TextAlignment="Center" HorizontalAlignment="Center"
                            Foreground="{DynamicResource TextSecondaryBrush}" />
                 <Button Content="重试" Style="{StaticResource AccentButtonStyle}"
@@ -232,10 +231,19 @@
                                        Margin="0,10,0,0" HorizontalAlignment="Center" />
                         </StackPanel>
 
+                        <!-- ★ 2026-11-28 用户要求"左栏会话列表滚轮平滑":
+                             默认 ScrollUnit=Item 时偏移单位是"条", 全局 WheelScroll 的按像素
+                             两级低通会主动跳过(见 WheelScroll.IsItemScrolling), 一格滚轮 = 瞬移 3 行。
+                             与 FollowPage 的 FollowUserListStyle 同款改成 Pixel 后, 偏移是像素,
+                             左栏同样走全局平滑滚轮, 距离由设置页「滚轮速度」统一控制。 -->
                         <ListBox x:Name="SessionList" ItemsSource="{Binding Sessions}"
                                  SelectedItem="{Binding Current, Mode=TwoWay}"
                                  Background="Transparent" BorderThickness="0"
                                  Margin="8,10,8,10"
+                                 VirtualizingPanel.IsVirtualizing="True"
+                                 VirtualizingPanel.VirtualizationMode="Recycling"
+                                 VirtualizingPanel.ScrollUnit="Pixel"
+                                 ScrollViewer.CanContentScroll="True"
                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                  SelectionChanged="OnSessionSelectionChanged">
                             <ListBox.ItemContainerStyle>
@@ -253,8 +261,10 @@
                                     <Setter Property="Margin" Value="0" />
                                     <!-- 兜底：点击的显式入口，不依赖 ListBox 自身的选中逻辑 -->
                                     <EventSetter Event="PreviewMouseLeftButtonDown" Handler="OnSessionRowPressed" />
-                                    <!-- 右键菜单(打开 UP 主主页): 在 Opening 里现挂, 见 handler 的说明 -->
-                                    <EventSetter Event="ContextMenuOpening" Handler="OnSessionContextMenuOpening" />
+                                    <!-- 右键菜单(打开 UP 主主页): 在右键**按下**时现挂菜单本身,
+                                         不能等 ContextMenuOpening —— 那时服务已经把菜单取走了,
+                                         见 handler 的说明 -->
+                                    <EventSetter Event="PreviewMouseRightButtonDown" Handler="OnSessionRightButtonDown" />
                                     <Setter Property="Template">
                                         <Setter.Value>
                                             <ControlTemplate TargetType="ListBoxItem">
@@ -301,7 +311,7 @@
                                                     MinWidth="16" Height="16" CornerRadius="8" Padding="4,0"
                                                     Background="{DynamicResource AccentBrush}"
                                                     Visibility="{Binding HasUnread, Converter={StaticResource BoolToVis}}">
-                                                <TextBlock Text="{Binding UnreadCount}" FontSize="10"
+                                                <TextBlock Text="{Binding UnreadCount}" FontSize="{DynamicResource Fs100}"
                                                            Foreground="{DynamicResource TextOnAccentBrush}"
                                                            HorizontalAlignment="Center" VerticalAlignment="Center" />
                                             </Border>
@@ -309,17 +319,17 @@
 
                                         <!-- 昵称 + 摘要 -->
                                         <StackPanel Grid.Column="1" Margin="10,0,8,0" VerticalAlignment="Center">
-                                            <TextBlock Text="{Binding DisplayName}" FontSize="13"
+                                            <TextBlock Text="{Binding DisplayName}" FontSize="{DynamicResource Fs130}"
                                                        FontWeight="SemiBold"
                                                        TextTrimming="CharacterEllipsis" />
-                                            <TextBlock Text="{Binding Preview}" FontSize="11"
+                                            <TextBlock Text="{Binding Preview}" FontSize="{DynamicResource Fs110}"
                                                        Margin="0,3,0,0"
                                                        Foreground="{DynamicResource TextSecondaryBrush}"
                                                        TextTrimming="CharacterEllipsis" />
                                         </StackPanel>
 
                                         <TextBlock Grid.Column="2" Text="{Binding TimeText}"
-                                                   Style="{StaticResource MetaTextStyle}" FontSize="10"
+                                                   Style="{StaticResource MetaTextStyle}" FontSize="{DynamicResource Fs100}"
                                                    VerticalAlignment="Top" Margin="0,4,0,0" />
                                     </Grid>
                                 </DataTemplate>
@@ -340,7 +350,7 @@
                     <!-- 会话标题 -->
                     <Border Grid.Row="0" Padding="20,12" BorderBrush="{DynamicResource DividerBrush}"
                             BorderThickness="0,0,0,1">
-                        <TextBlock Text="{Binding CurrentTitle}" FontSize="14" FontWeight="SemiBold"
+                        <TextBlock Text="{Binding CurrentTitle}" FontSize="{DynamicResource Fs140}" FontWeight="SemiBold"
                                    TextTrimming="CharacterEllipsis"
                                    Visibility="{Binding HasCurrent, Converter={StaticResource BoolToVis}}" />
                     </Border>
@@ -359,8 +369,8 @@
                                发送成功后服务端报错, 都会留下 ThreadError —— 那时列表里明明
                                有内容, 一行错误提示盖在气泡上会让人以为整段聊天都坏了。 -->
                         <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center"
-                                   Text="{Binding ThreadError}" FontSize="12" MaxWidth="380"
-                                   TextWrapping="Wrap" TextAlignment="Center"
+                                   Text="{Binding ThreadError}" FontSize="{DynamicResource Fs120}" MaxWidth="380"
+                                   TextWrapping="Wrap" LineHeight="{DynamicResource Lh190}" TextAlignment="Center"
                                    Foreground="{DynamicResource TextTertiaryBrush}">
                             <TextBlock.Style>
                                 <Style TargetType="TextBlock">
@@ -388,7 +398,7 @@
                                        而且它不该在滚到底部时还挂在视野里。 -->
                                 <Button x:Name="LoadMoreBtn" HorizontalAlignment="Center"
                                         Content="查看更早的消息" Margin="0,0,0,10"
-                                        Style="{StaticResource SubtleButtonStyle}" Padding="12,5" FontSize="11.5"
+                                        Style="{StaticResource SubtleButtonStyle}" Padding="12,5" FontSize="{DynamicResource Fs115}"
                                         Click="OnLoadOlderClick"
                                         Visibility="{Binding HasMoreHistory, Converter={StaticResource BoolToVis}}" />
 
@@ -411,8 +421,8 @@
                                                     CornerRadius="6" Padding="10,4" Margin="0,6"
                                                     Background="{DynamicResource ControlFillDefaultBrush}"
                                                     Visibility="Collapsed">
-                                                <TextBlock Text="{Binding Text}" FontSize="11.5"
-                                                           TextWrapping="Wrap" MaxWidth="420"
+                                                <TextBlock Text="{Binding Text}" FontSize="{DynamicResource Fs115}"
+                                                           TextWrapping="Wrap" LineHeight="{DynamicResource Lh180}" MaxWidth="420"
                                                            TextAlignment="Center"
                                                            Foreground="{DynamicResource TextTertiaryBrush}" />
                                             </Border>
@@ -457,10 +467,10 @@
                                                                 Visibility="{Binding ShowHeader, Converter={StaticResource BoolToVis}}">
                                                         <TextBlock Text="{Binding DataContext.PeerName,
                                                                           RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                                                   FontSize="11.5"
+                                                                   FontSize="{DynamicResource Fs115}"
                                                                    Foreground="{DynamicResource TextTertiaryBrush}"
                                                                    TextTrimming="CharacterEllipsis" MaxWidth="220" />
-                                                        <TextBlock Text="{Binding TimeText}" FontSize="10.5"
+                                                        <TextBlock Text="{Binding TimeText}" FontSize="{DynamicResource Fs105}"
                                                                    Margin="8,0,0,0" VerticalAlignment="Center"
                                                                    Foreground="{DynamicResource TextTertiaryBrush}" />
                                                     </StackPanel>
@@ -480,7 +490,7 @@
                                                         </Border.Style>
                                                         <controls:MessageText Content="{Binding Text}"
                                                                              Emotes="{Binding Emotes}"
-                                                                             FontSize="12.5"
+                                                                             FontSize="{DynamicResource Fs125}"
                                                                              TextForeground="{DynamicResource TextPrimaryBrush}" />
                                                     </Border>
 
@@ -505,6 +515,65 @@
                                                            Visibility="{Binding IsEmote, Converter={StaticResource BoolToVis}}"
                                                            behaviors:Cover.ImageSource="{Binding ImageUrl}"
                                                            MouseLeftButtonUp="OnMessageImageClick" Cursor="Hand" />
+
+                                                    <!-- ===== 分享卡片(issue #148: 转发到私信的视频等) =====
+                                                         以前分享/视频推送消息只解出了标题, 点不了也看不了。
+                                                         现在渲染成封面 + 标题 + 类型的可点击卡片:
+                                                         视频进内置播放器, 其它(番剧/专栏…)开内置浏览器,
+                                                         见 MessagesPage.xaml.cs 的 OnMessageShareClick。
+                                                         ★ 与图片一样不套气泡底色, 但用卡片底/边框区分。 -->
+                                                    <Border x:Name="PeerShare" Width="268" MaxWidth="300"
+                                                            Margin="0,2,0,0" HorizontalAlignment="Left"
+                                                            CornerRadius="8" ClipToBounds="True"
+                                                            Background="{DynamicResource CardBackgroundBrush}"
+                                                            BorderBrush="{DynamicResource CardBorderBrush}"
+                                                            BorderThickness="1" Cursor="Hand"
+                                                            ToolTip="{Binding Share.Url}"
+                                                            MouseLeftButtonUp="OnMessageShareClick"
+                                                            Visibility="{Binding IsShare, Converter={StaticResource BoolToVis}}">
+                                                        <Grid>
+                                                            <Grid.RowDefinitions>
+                                                                <RowDefinition Height="150" />
+                                                                <RowDefinition Height="Auto" />
+                                                            </Grid.RowDefinitions>
+                                                            <Border Grid.Row="0" CornerRadius="8,8,0,0"
+                                                                    ClipToBounds="True"
+                                                                    Background="{DynamicResource PlaceholderBrush}">
+                                                                <Grid>
+                                                                    <Border CornerRadius="8,8,0,0"
+                                                                            behaviors:Cover.Source="{Binding Share.CoverUrl}" />
+                                                                    <!-- 视频播放角标: 只有视频分享显示 -->
+                                                                    <Border Width="44" Height="44" CornerRadius="22"
+                                                                            HorizontalAlignment="Center"
+                                                                            VerticalAlignment="Center"
+                                                                            Background="#8C000000"
+                                                                            Visibility="{Binding Share.IsVideo,
+                                                                                Converter={StaticResource BoolToVis}}">
+                                                                        <TextBlock Text="&#xE768;"
+                                                                                   FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                                                                   FontSize="17" Foreground="White"
+                                                                                   HorizontalAlignment="Center"
+                                                                                   VerticalAlignment="Center" />
+                                                                    </Border>
+                                                                </Grid>
+                                                            </Border>
+                                                            <StackPanel Grid.Row="1" Margin="10,8,10,9">
+                                                                <TextBlock Text="{Binding Share.Title}" FontSize="{DynamicResource Fs125}"
+                                                                           FontWeight="SemiBold" TextWrapping="Wrap"
+                                                                           LineHeight="{DynamicResource Lh170}" LineStackingStrategy="BlockLineHeight"
+                                                                           MaxHeight="{DynamicResource Mh17x2}" TextTrimming="CharacterEllipsis"
+                                                                           Foreground="{DynamicResource TextPrimaryBrush}" />
+                                                                <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                                                                    <TextBlock Text="{Binding Share.KindText}" FontSize="{DynamicResource Fs105}"
+                                                                               Foreground="{DynamicResource AccentTextBrush}" />
+                                                                    <TextBlock Text="{Binding Share.Author}" FontSize="{DynamicResource Fs105}"
+                                                                               Margin="6,0,0,0"
+                                                                               Foreground="{DynamicResource TextTertiaryBrush}"
+                                                                               TextTrimming="CharacterEllipsis" MaxWidth="170" />
+                                                                </StackPanel>
+                                                            </StackPanel>
+                                                        </Grid>
+                                                    </Border>
                                                 </StackPanel>
 
                                                 <!-- 自己头像(靠右, 只在组首显示) -->
@@ -528,12 +597,12 @@
                                                     <StackPanel Orientation="Horizontal" Margin="0,0,2,4"
                                                                 HorizontalAlignment="Right"
                                                                 Visibility="{Binding ShowHeader, Converter={StaticResource BoolToVis}}">
-                                                        <TextBlock Text="{Binding TimeText}" FontSize="10.5"
+                                                        <TextBlock Text="{Binding TimeText}" FontSize="{DynamicResource Fs105}"
                                                                    VerticalAlignment="Center" Margin="0,0,8,0"
                                                                    Foreground="{DynamicResource TextTertiaryBrush}" />
                                                         <TextBlock Text="{Binding DataContext.MyName,
                                                                           RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                                                   FontSize="11.5"
+                                                                   FontSize="{DynamicResource Fs115}"
                                                                    Foreground="{DynamicResource TextTertiaryBrush}"
                                                                    TextTrimming="CharacterEllipsis" MaxWidth="220" />
                                                     </StackPanel>
@@ -544,7 +613,7 @@
                                                             Visibility="{Binding IsBubbleText, Converter={StaticResource BoolToVis}}">
                                                         <controls:MessageText Content="{Binding Text}"
                                                                              Emotes="{Binding Emotes}"
-                                                                             FontSize="12.5"
+                                                                             FontSize="{DynamicResource Fs125}"
                                                                              TextForeground="{DynamicResource TextOnAccentBrush}" />
                                                     </Border>
 
@@ -564,6 +633,59 @@
                                                            Visibility="{Binding IsEmote, Converter={StaticResource BoolToVis}}"
                                                            behaviors:Cover.ImageSource="{Binding ImageUrl}"
                                                            MouseLeftButtonUp="OnMessageImageClick" Cursor="Hand" />
+
+                                                    <!-- 分享卡片(自己转发的, 靠右)。样式与 PeerShare 一致, 只是对齐方向不同 -->
+                                                    <Border x:Name="MineShare" Width="268" MaxWidth="300"
+                                                            Margin="0,2,0,0" HorizontalAlignment="Right"
+                                                            CornerRadius="8" ClipToBounds="True"
+                                                            Background="{DynamicResource CardBackgroundBrush}"
+                                                            BorderBrush="{DynamicResource CardBorderBrush}"
+                                                            BorderThickness="1" Cursor="Hand"
+                                                            ToolTip="{Binding Share.Url}"
+                                                            MouseLeftButtonUp="OnMessageShareClick"
+                                                            Visibility="{Binding IsShare, Converter={StaticResource BoolToVis}}">
+                                                        <Grid>
+                                                            <Grid.RowDefinitions>
+                                                                <RowDefinition Height="150" />
+                                                                <RowDefinition Height="Auto" />
+                                                            </Grid.RowDefinitions>
+                                                            <Border Grid.Row="0" CornerRadius="8,8,0,0"
+                                                                    ClipToBounds="True"
+                                                                    Background="{DynamicResource PlaceholderBrush}">
+                                                                <Grid>
+                                                                    <Border CornerRadius="8,8,0,0"
+                                                                            behaviors:Cover.Source="{Binding Share.CoverUrl}" />
+                                                                    <Border Width="44" Height="44" CornerRadius="22"
+                                                                            HorizontalAlignment="Center"
+                                                                            VerticalAlignment="Center"
+                                                                            Background="#8C000000"
+                                                                            Visibility="{Binding Share.IsVideo,
+                                                                                Converter={StaticResource BoolToVis}}">
+                                                                        <TextBlock Text="&#xE768;"
+                                                                                   FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                                                                   FontSize="17" Foreground="White"
+                                                                                   HorizontalAlignment="Center"
+                                                                                   VerticalAlignment="Center" />
+                                                                    </Border>
+                                                                </Grid>
+                                                            </Border>
+                                                            <StackPanel Grid.Row="1" Margin="10,8,10,9">
+                                                                <TextBlock Text="{Binding Share.Title}" FontSize="{DynamicResource Fs125}"
+                                                                           FontWeight="SemiBold" TextWrapping="Wrap"
+                                                                           LineHeight="{DynamicResource Lh170}" LineStackingStrategy="BlockLineHeight"
+                                                                           MaxHeight="{DynamicResource Mh17x2}" TextTrimming="CharacterEllipsis"
+                                                                           Foreground="{DynamicResource TextPrimaryBrush}" />
+                                                                <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                                                                    <TextBlock Text="{Binding Share.KindText}" FontSize="{DynamicResource Fs105}"
+                                                                               Foreground="{DynamicResource AccentTextBrush}" />
+                                                                    <TextBlock Text="{Binding Share.Author}" FontSize="{DynamicResource Fs105}"
+                                                                               Margin="6,0,0,0"
+                                                                               Foreground="{DynamicResource TextTertiaryBrush}"
+                                                                               TextTrimming="CharacterEllipsis" MaxWidth="170" />
+                                                                </StackPanel>
+                                                            </StackPanel>
+                                                        </Grid>
+                                                    </Border>
                                                 </StackPanel>
                                             </Grid>
                                         </Grid>
@@ -617,7 +739,7 @@
 
                             <!-- ★ 错误提示只在**没有表情可显示**时出现:
                                  否则一次网络抖动就会在表情墙上压一行字, 而表情明明还在。 -->
-                            <TextBlock Text="{Binding EmojiError}" FontSize="12" HorizontalAlignment="Center"
+                            <TextBlock Text="{Binding EmojiError}" FontSize="{DynamicResource Fs120}" HorizontalAlignment="Center"
                                        VerticalAlignment="Center"
                                        Foreground="{DynamicResource TextTertiaryBrush}">
                                 <TextBlock.Style>
@@ -643,7 +765,7 @@
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate>
                                             <StackPanel Margin="0,0,0,10">
-                                                <TextBlock Text="{Binding Text}" FontSize="11.5"
+                                                <TextBlock Text="{Binding Text}" FontSize="{DynamicResource Fs115}"
                                                            Margin="2,0,0,4"
                                                            Foreground="{DynamicResource TextTertiaryBrush}" />
                                                 <ItemsControl ItemsSource="{Binding Emotes}">
@@ -678,8 +800,10 @@
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
 
-                            <!-- 表情 / 图片 -->
-                            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                            <!-- 表情 / 图片。
+                                 ★ 贴底对齐: 输入框会随内容长高(单行 → 多行), 居中的话按钮
+                                   会浮在框的垂直中间, 离底部越来越远。 -->
+                            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Bottom">
                                 <Button Style="{StaticResource MsgToolButtonStyle}"
                                         Command="{Binding ToggleEmojiPanelCommand}"
                                         ToolTip="表情" IsEnabled="{Binding HasCurrent}">
@@ -694,16 +818,24 @@
                                 </Button>
                             </StackPanel>
 
+                            <!-- ★ 2026-11-28 用户要求"消息过长自动扩展":
+                                 多行 + 换行后, 外层 Auto 行会随内容长高(空框约 50, 每多一行 +16.5,
+                                 最多 120 ≈ 4 行), 超过 MaxHeight 就在框内出纵向滚动条,
+                                 不再把输入区撑爆。
+                                 宽度由所在列的 * 决定, 所以 TextBox 量出来的高度就是换行后的真实行数。 -->
                             <TextBox x:Name="DraftBox" Grid.Column="1"
                                      Style="{StaticResource FluentTextBoxStyle}"
                                      Text="{Binding Draft, UpdateSourceTrigger=PropertyChanged}"
-                                     KeyDown="OnDraftKeyDown" MaxLength="500"
+                                     PreviewKeyDown="OnDraftPreviewKeyDown" MaxLength="500"
+                                     AcceptsReturn="True" TextWrapping="Wrap"
+                                     MaxHeight="120"
+                                     VerticalScrollBarVisibility="Auto"
                                      IsEnabled="{Binding CanType}" />
 
-                            <StackPanel Grid.Column="2" Orientation="Horizontal">
+                            <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Bottom">
                                 <!-- 上传中: 按钮位置换成一句提示, 不弹窗、不阻塞界面 -->
                                 <TextBlock Text="正在发送图片…" VerticalAlignment="Center" Margin="0,0,10,0"
-                                           FontSize="11.5"
+                                           FontSize="{DynamicResource Fs115}"
                                            Foreground="{DynamicResource TextTertiaryBrush}"
                                            Visibility="{Binding UploadingImage, Converter={StaticResource BoolToVis}}" />
                                 <Button Content="发送" Margin="10,0,0,0"
@@ -741,7 +873,7 @@
                 <!-- 整块错误: 只在**一条都没加载出来**时占位(ShowError) -->
                 <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="440"
                             Visibility="{Binding CurrentFeed.ShowError, Converter={StaticResource BoolToVis}}">
-                    <TextBlock Text="{Binding CurrentFeed.Error}" FontSize="12.5" TextWrapping="Wrap"
+                    <TextBlock Text="{Binding CurrentFeed.Error}" FontSize="{DynamicResource Fs125}" TextWrapping="Wrap" LineHeight="{DynamicResource Lh190}"
                                TextAlignment="Center"
                                Foreground="{DynamicResource TextTertiaryBrush}" />
                     <Button Content="重试" Style="{StaticResource SubtleButtonStyle}"
@@ -750,7 +882,7 @@
                 </StackPanel>
 
                 <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center"
-                           Text="{Binding CurrentFeed.EmptyText}" FontSize="13"
+                           Text="{Binding CurrentFeed.EmptyText}" FontSize="{DynamicResource Fs130}"
                            Foreground="{DynamicResource TextTertiaryBrush}"
                            Visibility="{Binding CurrentFeed.IsEmpty, Converter={StaticResource BoolToVis}}" />
 
@@ -777,6 +909,8 @@
                                         <Border Grid.Column="0" Width="38" Height="38" CornerRadius="19"
                                                 VerticalAlignment="Top" ClipToBounds="True"
                                                 Background="{DynamicResource AccentSoftFillBrush}"
+                                                Cursor="Hand" ToolTip="查看主页"
+                                                MouseLeftButtonUp="OnFeedAvatarClick"
                                                 behaviors:Cover.Source="{Binding UserFace}">
                                             <TextBlock Text="&#xE77B;"
                                                        FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
@@ -786,7 +920,7 @@
                                         </Border>
 
                                         <StackPanel Grid.Column="1" Margin="12,0,12,0">
-                                            <TextBlock Text="{Binding HeaderText}" FontSize="13"
+                                            <TextBlock Text="{Binding HeaderText}" FontSize="{DynamicResource Fs130}"
                                                        FontWeight="SemiBold"
                                                        TextTrimming="CharacterEllipsis" />
                                             <!-- ★ 正文最多 3 行。
@@ -796,21 +930,21 @@
                                                  再配合 TextTrimming 让末行收成省略号。
                                                  不能只给 MaxHeight 不设 LineHeight —— 那样会按像素
                                                  在半行中间切开, 看着像渲染坏了。 -->
-                                            <TextBlock Text="{Binding Content}" FontSize="12.5" Margin="0,5,0,0"
+                                            <TextBlock Text="{Binding Content}" FontSize="{DynamicResource Fs125}" Margin="0,5,0,0"
                                                        TextWrapping="Wrap"
-                                                       LineHeight="18" LineStackingStrategy="BlockLineHeight"
-                                                       MaxHeight="56"
+                                                       LineHeight="{DynamicResource Lh180}" LineStackingStrategy="BlockLineHeight"
+                                                       MaxHeight="{DynamicResource Mh18x3}"
                                                        TextTrimming="CharacterEllipsis"
                                                        Foreground="{DynamicResource TextSecondaryBrush}"
                                                        Visibility="{Binding HasContent, Converter={StaticResource BoolToVis}}" />
-                                            <TextBlock Text="{Binding ContextTitle}" FontSize="11.5"
+                                            <TextBlock Text="{Binding ContextTitle}" FontSize="{DynamicResource Fs115}"
                                                        Margin="0,6,0,0"
                                                        TextTrimming="CharacterEllipsis"
                                                        Foreground="{DynamicResource TextTertiaryBrush}"
                                                        Visibility="{Binding HasContext, Converter={StaticResource BoolToVis}}" />
                                         </StackPanel>
 
-                                        <TextBlock Grid.Column="2" Text="{Binding TimeText}" FontSize="10.5"
+                                        <TextBlock Grid.Column="2" Text="{Binding TimeText}" FontSize="{DynamicResource Fs105}"
                                                    VerticalAlignment="Top" Margin="0,2,0,0"
                                                    Foreground="{DynamicResource TextTertiaryBrush}" />
                                     </Grid>
@@ -820,9 +954,9 @@
                     </ItemsControl>
 
                         <!-- 翻页失败: 列表已有内容时只在这里给一行小字, 不弹整块错误 -->
-                        <TextBlock Text="{Binding CurrentFeed.Error}" FontSize="11.5"
+                        <TextBlock Text="{Binding CurrentFeed.Error}" FontSize="{DynamicResource Fs115}"
                                    HorizontalAlignment="Center" Margin="0,4,0,8"
-                                   TextWrapping="Wrap" TextAlignment="Center" MaxWidth="460"
+                                   TextWrapping="Wrap" LineHeight="{DynamicResource Lh180}" TextAlignment="Center" MaxWidth="460"
                                    Foreground="{DynamicResource TextTertiaryBrush}"
                                    Visibility="{Binding CurrentFeed.ShowInlineError, Converter={StaticResource BoolToVis}}" />
 

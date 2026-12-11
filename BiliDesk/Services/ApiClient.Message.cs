@@ -242,6 +242,22 @@ public partial class ApiClient
                                 item.Text = ExtractSystemTip(content);
                                 break;
 
+                            // ★ issue #148: 转发到私信的视频/番剧/专栏等走这两类。
+                            //   msg_type=7 分享消息(source=5 视频, 带 bvid/title/thumb/author);
+                            //   msg_type=11 视频推送(带 bvid/title/cover/rid)。
+                            //   以前落到 default 只从 JSON 里取出了 title ⇒ 界面上只剩一行标题、点不了。
+                            //   现在解析成可点击的分享卡片(见 Helpers/MsgShareParser.cs)。解析不出来
+                            //   再退回旧行为(至少显示标题), 不让消息凭空消失。
+                            case 7:   // 分享消息(视频/番剧/专栏/动态…)
+                            case 11:  // 视频推送
+                                item.Share = MsgShareParser.Parse(content, msgType);
+                                if (item.Share == null)
+                                {
+                                    item.Text = DecodeMsgContent(content);
+                                    if (item.Text.Length == 0) item.Text = "[分享]";
+                                }
+                                break;
+
                             default:
                                 item.Text = DecodeMsgContent(content);
                                 if (item.Text.Length == 0) item.Text = "[暂不支持的消息类型]";
@@ -249,11 +265,18 @@ public partial class ApiClient
                         }
 
                         // 把这条消息**真的用到**的表情挑出来挂上(没用到就不占内存)
+                        //
+                        // ★ 用 Shortcodes 扫而不是遍历整张表做 Contains(2026-11-28):
+                        //   一张 e_infos 可能几十条、一页 30 条消息 —— 逐条 × 逐表情的
+                        //   Contains 是纯浪费; 而且正文里的短代码本来就只有零到几个。
+                        // ★ 这里**只**用服务端 e_infos。它漏掉的表情由 MessagesViewModel
+                        //   拿本地表情面板补(见 AttachEmotes / FillMissingEmotes) ——
+                        //   ApiClient 不该反向依赖界面侧的表情缓存。
                         if (emotes.Count > 0 && item.Text.Length > 0)
                         {
-                            foreach (var kv in emotes)
-                                if (item.Text.Contains(kv.Key, StringComparison.Ordinal))
-                                    item.Emotes[kv.Key] = kv.Value;
+                            foreach (var sc in MsgContentParser.Shortcodes(item.Text))
+                                if (emotes.TryGetValue(sc, out var found))
+                                    item.Emotes[sc] = found;
                         }
 
                         list.Add(item);
@@ -523,6 +546,12 @@ public partial class ApiClient
         var msgType = GetInt(lastMsg, "msg_type");
         if (msgType == 2) return "[图片]";
         if (msgType == 6) return "[表情]";
+        // 分享/视频推送: 摘要显示 "[视频] 标题" 之类, 比只给标题更清楚
+        if (msgType == 7 || msgType == 11)
+        {
+            var share = MsgShareParser.Parse(GetStr(lastMsg, "content"), msgType);
+            return share?.PreviewText ?? "[分享]";
+        }
         var text = DecodeMsgContent(GetStr(lastMsg, "content"));
         if (text.Length > 0) return text;
         return "";

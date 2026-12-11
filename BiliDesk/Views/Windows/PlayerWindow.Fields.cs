@@ -38,7 +38,7 @@ namespace BiliDesk.Views;
 //     .Actions.cs     三连/关注/收藏          .Listen.cs     听视频
 //     .States.cs      互动状态刷新            .Comments.cs   评论加载与排序
 //     .Season.cs      合集与分P               .CommentActions.cs 评论互动
-//     .Sponsor.cs     Toast + 赞助片段        .VideoArea.cs  视频区 HWND/背景
+//     .Toast.cs       Toast                   .VideoArea.cs  视频区 HWND/背景
 //     .Lifetime.cs    关闭/定时器清理/诊断    .Recovery.cs   卡顿自愈/地址保鲜
 //     .Subtitle.cs    字幕(CC/AI)全链路
 /// <summary>
@@ -55,10 +55,15 @@ public partial class PlayerWindow : FluentWindow
     ///   时那棵浮层树跟不上, 实测会与视频区错位 195×186px(还正好差一个系统 DPI 的 1/1.25):
     ///   `.probes/bd-probe-uiscale-player`。视频 HWND 本身其实是**跟得上**变换的(实测 0px 偏差),
     ///   出问题的只有浮层 —— 但浮层里有控制栏, 错位不可接受。
-    /// ★ 所以缩放的落点是 <see cref="InfoPanel"/>: 右侧那 400px 一列(标题/UP 主卡/操作栏/
+    /// ★ 所以缩放的落点是 <see cref="InfoPanel"/>: 右侧那一列(标题/UP 主卡/操作栏/
     ///   简介与评论 Tab/评论列表, 以及盖在它上面的合集面板与 Toast)全在它里面。
-    ///   宽度仍是父容器给的 400(固定), LayoutTransform 只把内部按 1/倍率 排版再放大 ⇒
-    ///   字与控件变大、可见内容变少, 视频区尺寸一点不受影响。
+    ///   LayoutTransform 只把内部按 1/倍率 排版再放大 ⇒ 字与控件变大、可见条目变少。
+    /// ★★★ 列宽**必须跟着倍率一起长**(issue #161): 列宽固定 400 时, 125% 缩放下面板
+    ///   只有 320 逻辑宽(DIP), 而字号缩放放大的是逻辑字号 —— 文字相对面板变宽,
+    ///   最宽的「稍后再看」「N人正在看」会被 ScrollViewer 横向裁掉。
+    ///   现在列宽 = 400 × 倍率(见 Helpers.PlayerInfoPanelWidth), 面板逻辑宽恒为 400,
+    ///   内部版式与 100% 时逐像素一致, 只是整体放大。
+    ///   代价: 缩放 >100% 时视频区相应变窄 —— 这是"右侧信息栏参与缩放"的既有取舍。
     /// </summary>
     protected override FrameworkElement? ScaleRoot => InfoPanel;
 
@@ -68,6 +73,24 @@ public partial class PlayerWindow : FluentWindow
     private string _currentBvid = "";
     /// <summary>当前播的是离线缓存里的本地文件(没有 aid/cid, 也没有在线互动)</summary>
     private bool _isLocalPlayback;
+
+    /// <summary>
+    /// 本窗口的播放缓存会话(issue #67): 远端点播流改走本地回环 Range 代理, 把 libVLC
+    /// 实际拉过的字节留在磁盘, 回退时直接命中本地、不再回源; 窗口关闭时整体清掉。
+    /// null = 未启用/监听启动失败 → 回退直连(播放行为与旧版一致)。
+    /// </summary>
+    private PlaybackCacheSession? _playCacheSession;
+
+    /// <summary>是否已尝试创建缓存会话 —— 只试一次, 失败就不再反复尝试(避免每次换片都重建/刷日志)。</summary>
+    private bool _playCacheSessionTried;
+
+    /// <summary>
+    /// 本地文件章节的**读取代次**(2026-11-28): 本地文件的章节是读文件拿的, 读盘在后台
+    /// 线程做, 读完才回 UI 线程落地 —— 这中间用户可能已经换了片或关了窗口,
+    /// 用它把过期结果作废(与字幕的 gen 防串同款)。
+    /// ★ 窗口级**单调**计数(同 <c>_loadGen</c>): 换片**不清**, 每次打开本地文件自己 ++。
+    /// </summary>
+    private int _localChapterGen;
 
     /// <summary>
     /// 当前播的是**直播间**。和本地文件一样没有 aid/cid, 所以互动/评论/进度上报都不做;
@@ -261,6 +284,18 @@ public partial class PlayerWindow : FluentWindow
     private bool _eofFallbackToStartTried;
 
     /// <summary>
+    /// 本次 <see cref="_resumeAfterSwitchMs"/> 是不是"用户明确要跳到的 seek 目标"
+    /// (而不是"续播 / 换清晰度恢复进度")。
+    ///
+    /// ★★★ 2026-11-29(修"长视频拖进度条回到初始位置"的又一处漏网):
+    ///   <c>Playing</c> 里对续播会做"太靠片尾 / 超过 98% 就当看完, 从头播"的处理。
+    ///   那对**续播**是对的(避免一打开就播完), 但**对用户拖进度条是错的** ——
+    ///   90 分钟的视频只要拖进最后 2%(约 1 分 49 秒)就会被这条规则改成 0,
+    ///   表现就是"拖到后面又回到初始位置"。用户明确指定的跳转只应夹到安全上界, 绝不能归零。
+    /// </summary>
+    private bool _resumeIsSeekTarget;
+
+    /// <summary>
     /// 进度条按下那一刻的值(松手时比对, 判断"有没有真的挪动过", 见 <see cref="FinishProgressScrub"/>)。
     /// </summary>
     private double _progressDragStartValue;
@@ -298,6 +333,21 @@ public partial class PlayerWindow : FluentWindow
 
     /// <summary>一次 seek 从发出到"重发/重建"的等待上限。必须大于正常回退过渡(~2.2s)。</summary>
     private const long SeekConfirmTimeoutMs = 3_500;
+
+    /// <summary>
+    /// 远端 fMP4 长视频: "seek 已被受理、位置已 ACK 到目标, 但画面还没恢复"的最长耐心(毫秒)。
+    ///
+    /// ★★★ 2026-11-29(修"长视频拖进度条回到初始位置", 用户提供 BV1pB15zkET9 复现):
+    ///   用 LibVLC 对真实片源实测, 这种远端 fMP4(哪怕只有 480P)一次深跳从发出到画面真正
+    ///   在目标处出帧, **稳定要 6~10 秒甚至更久**(`Time` 先 ACK 到目标, 然后原地不动一大段)。
+    ///   旧看门狗把"ACK 到目标但还没动"当成"没落地", 3.5s 就开始重发、10.5s 直接重建 ——
+    ///   而重建又把位置打回 0 从头再来, 用户看到的就是"拖完回到开头"。
+    ///   位置钉在目标附近时允许输入继续缓冲，并以这个上限兜底。
+    ///   若输入字节与画面帧持续都没有变化，可以提前按相同目标重建一次。
+    /// </summary>
+    private const long SeekLandingPatienceMs = 30_000;
+
+    private SeekLandingActivity _seekLandingActivity;
 
     /// <summary>EOF 时把"最近一次 seek 还没落地"视作假 EOF 的时间窗。</summary>
     private const long SeekEofRecoverWindowMs = 15_000;
@@ -427,6 +477,61 @@ public partial class PlayerWindow : FluentWindow
 
     /// <summary>MediaStats 采样间隔(毫秒)。1 秒足够判定 4 秒冻结, 又不给心跳添负担。</summary>
     private const long VoutSampleIntervalMs = 1_000;
+
+    // ------------------------------------------------------------ 音频卡顿 / 掉线的自愈
+    //
+    // ★★★ 2026-11-29(用户报「播放视频容易音频卡顿, 小概率前进后退几下能好,
+    //   有时只能退出视频重新进入, 暂时无法稳定复现」):
+    //   现有两套看门狗都盖不住这个故障 ——
+    //     · 卡顿自愈(StallRecoveryPolicy)只看 `_mp.Time`: 本故障里视频是主时钟、照常推进,
+    //       所以它永远不触发;
+    //     · 画面冻结自愈(VoutFreezePolicy)只看 `DisplayedPictures`: 本故障画面恰恰是好的;
+    //     · HealAudioIfDead 只认 `AudioTrack == -1`, 对"音轨选着但缓冲一直丢 / 输出卡住"无能为力。
+    //   ⇒ 用 MediaStats 的音频计数补上第三套: 丢缓冲判定「卡顿」、计数停住判定「掉线」,
+    //     逐级用「重选音轨(廉价) → 重建 input(等于退出重进)」恢复。
+    //     判定逻辑全在 Services/AudioHealthPolicy.cs(纯逻辑, 可单测); 这里只负责采样与执行。
+
+    /// <summary>音频健康看门狗的判定状态机(阈值/沉降/预算全在里面)</summary>
+    private readonly AudioHealthPolicy _audioPolicy = new();
+
+    /// <summary>一次音频自愈是否正在进行(防和心跳 / 卡顿自愈 / 画面冻结自愈叠出两条重建)</summary>
+    private bool _audioRecoveryInFlight;
+
+    /// <summary>上一次采样音频 MediaStats 的时刻(TickCount64; 心跳 500ms, 这里降频到 1s)</summary>
+    private long _lastAudioSampleAt = -1;
+
+    /// <summary>本片是否已经提示过"音频自动恢复放弃"(只弹一次, 别每拍刷 Toast)</summary>
+    private bool _audioGiveUpToasted;
+
+    /// <summary>本片是否已经记录过"拿不到音频统计"(只记一次, 免得日志每秒一行)</summary>
+    private bool _audioStatsUnavailableLogged;
+
+    /// <summary>音频自愈时的遮罩文案(与"正在缓冲""画面卡住"区分开, 便于日志与收尾判断)</summary>
+    private const string AudioRecoveringText = "音频卡顿，正在恢复…";
+
+    /// <summary>音频 MediaStats 采样间隔(毫秒)。1 秒足够判定 5 秒卡死, 又不给心跳添负担。</summary>
+    private const long AudioSampleIntervalMs = 1_000;
+
+    // ------------------------------------------------------------ 音频掉线兜底(2026-12-05, issue #150)
+    //
+    // ★ 为什么在 AudioHealthPolicy 之外再加一层: 那套依赖 MediaStats 音频计数, 而 B 站点播是
+    //   DASH 双流 + :input-slave 音轨, slave 音频不保证把计数汇进主 Media 统计 —— 统计拿不到时
+    //   它只会记一次日志然后永不动作, 恰好在"声音彻底没了"时失明。本层改用不依赖统计的
+    //   AudioTrackCount / Volume 判"本片曾有过音频、后来 aout 消失"。判定逻辑全在
+    //   Services/AudioOutagePolicy.cs(纯逻辑, 可单测); 这里只负责采样与执行。
+    // ★ 不碰 MediaPlayer.Mute: 本机读数不可靠(见 Lifetime.cs), 不能用也不能改。
+
+    /// <summary>与 MediaStats 无关的 aout/音轨掉线看门狗(阈值/沉降/预算全在里面)</summary>
+    private readonly AudioOutagePolicy _audioOutagePolicy = new();
+
+    /// <summary>本片是否已经提示过"音频掉线自动恢复放弃"(只弹一次, 别每拍刷 Toast)</summary>
+    private bool _audioOutageGiveUpToasted;
+
+    /// <summary>
+    /// seek 静音"该恢复却没恢复"的持续计时(TickCount64; -1 = 没有)。见 EnforceSeekMuteRecovery:
+    /// 任何漏调 ClearSeekWatchdog 的路径都会把音量永久钉在 0, 表现正是"画面正常但没声、调音量无效"。
+    /// </summary>
+    private long _seekMuteStuckSince = -1;
 
     // ------------------------------------------------------------ 播放地址保鲜
     //
@@ -567,6 +672,16 @@ public partial class PlayerWindow : FluentWindow
     private string? _lastPlayUrl;
 
     /// <summary>
+    /// 当前直播档位下的**全部候选线路**(主线路 + 备用 CDN, 按接口顺序)。
+    /// ★ 2026-12-05: 以前只留 <c>url_info[0]</c> 一条, 线路劣化时重连还是取同一条 ⇒ 反复断流。
+    ///   现在断流重连会轮换 host(见 <see cref="PickNextLiveUrl"/>)。
+    /// </summary>
+    private List<string> _liveUrlCandidates = new();
+
+    /// <summary>线路轮换游标: 上一次用的是候选里的第几条。</summary>
+    private int _liveUrlIndex;
+
+    /// <summary>
     /// 上一次用的音轨地址(DASH 才有, 单文件源为 null)。
     /// 留着它只为一件事: 「重播」。DASH 的音视频是两个文件, 重播必须原样重建这个组合,
     /// 否则重播会变成"只有画面没有声音"。
@@ -664,6 +779,25 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private string _coverUrl = "";
 
+    /// <summary>
+    /// 当前 UP 头像已解码的位图(<see cref="LoadUpAvatarAsync"/> 回填)。
+    /// 用途: 播完页那枚 44px 圆框要贴同一张头像 —— 不复用就得为它再下载/解码一次。
+    /// ★ 引用类型, 自检本来不审; 换片时由新的加载覆盖, 不需要单独清。
+    /// </summary>
+    private System.Windows.Media.Imaging.BitmapSource? _upAvatarBitmap;
+
+    /// <summary>
+    /// UP 主头像加载的代次(每次发起加载 / 换片源 +1)。
+    ///
+    /// ★★ 不能拿 <see cref="_mediaEpoch"/> 当这道闸(2026-12-10 用户报"有些 UP 主头像不显示"):
+    ///   _mediaEpoch 在**每次 PlayMedia 起一条新 input** 时都会 +1, 包括本条视频自己的首次起播。
+    ///   而头像下载/解码与取流起播是**并行**的 —— 起播一快(或头像那张图稍慢), 慢到的头像就会
+    ///   被误判成"上一条的"丢掉; 只有磁盘缓存里已有、秒回的头像才稳赢。用户看到的就是
+    ///   "有些人的头像出得来、有些人的出不来"(第一次加载的 UP 最容易中)。
+    ///   所以这里单独一个代次: 只有"头像目标真的变了"(新发起一次加载 / 换片源)才 +1。
+    /// </summary>
+    private int _upAvatarGen;
+
     // --- 视频区手势: 单击播放暂停 / 双击全屏 / 长按快进 ---
     private DispatcherTimer? _longPressTimer;     // 检测长按 >= 500ms
     private DispatcherTimer? _singleClickTimer;   // 单击延迟执行(给双击留判定窗口)
@@ -699,14 +833,29 @@ public partial class PlayerWindow : FluentWindow
     // ★ 2026-11-21 修"长按倍速时控制栏倍速与实际不同步": 长按期间控制栏的倍速文字
     //   **跟着临时倍速走**(StartFastForward / TryStepFastForwardSpeed 会改它), 松手再由
     //   StopFastForward 改回原值。旧版故意不碰 SpeedText, 结果长按 3x 时控制栏还写着 1.0x。
-    /// <summary>长按快进的倍速</summary>
-    private const float FastForwardRate = 2.0f;
+    /// <summary>
+    /// 长按快进的**默认**倍速。仅在 settings.json 里没有记忆值时用到
+    /// (见 <see cref="RememberedFastForwardRate"/>)。★★★ 2026-11-28(issue #131) 之前
+    /// 这是唯一来源 —— 每次长按都从 2x 起步、松手再抹回 2x, 用户切到 3x 的档位留不下来。
+    /// </summary>
+    private const float FastForwardRate = Helpers.FastForwardSpeedPolicy.Default;
+
+    /// <summary>
+    /// 长按快进**记住的**档位(2026-11-28, issue #131)。
+    ///
+    /// ★ 来源是 settings.json(SettingsStore.FastForwardRate), 每次长按开始时现读 ——
+    ///   不缓存在窗口字段里, 免得出现"设置页改了但已经开着的播放器还用旧值"这种分裂。
+    /// ★ 读到的值已经由 SettingsStore 在 Load 时 Normalize 过, 这里再收一次是防
+    ///   "运行期被别处直接赋了脏值"(该属性是 public set, 与 PlayerVolume 同一口径)。
+    /// </summary>
+    private static float RememberedFastForwardRate
+        => Helpers.FastForwardSpeedPolicy.Normalize(Svc.Settings.FastForwardRate);
 
     /// <summary>当前是否处于"长按快进"中(速率已被切成 <see cref="_fastForwardTarget"/>)。</summary>
     private bool _isFastForwarding;
 
     /// <summary>
-    /// 长按快进开始: 切到 <see cref="_fastForwardTarget"/>(默认 <see cref="FastForwardRate"/>, 即 2x)。
+    /// 长按快进开始: 切到 <see cref="_fastForwardTarget"/>(默认取记住的档位, 首次是 2x)。
     ///
     /// ★ 2026-11-21: 长按期间 ↑/↓ 可以在 1.5x / 2x / 3x 间改这个目标
     ///   (见 TryStepFastForwardSpeed), 但**不影响**松手恢复值。
@@ -720,8 +869,13 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>
     /// 本次长按实际要切到的倍速。
     ///
-    /// ★ 2026-11-21(用户指定): **固定从 2x 起步, 且不记忆上次选择** ——
-    ///   每次长按都重置成 2x, 与"正片当前倍速"无关, 与上一次长按里按过 ↑/↓ 也无关。
+    /// ★ 2026-11-28(issue #131): 改为**记住上一次选的档位**。旧行为(2026-11-21)是
+    ///   "固定从 2x 起步且不记忆", 用户实测后明确要求改成记忆 —— 常用 3x 的人每次长按
+    ///   都要重新滚一格, 反而更麻烦。
+    ///   记忆值存在 settings.json(SettingsStore.FastForwardRate), 跨视频、跨重启都保留;
+    ///   切档时立刻写回(见 TryStepFastForwardSpeed), 不依赖松手那一下 ——
+    ///   松手路径可能走不到(关窗/换片/失焦)。
+    /// ★ 与"正片当前倍速"仍然无关: 长按永远切成三档之一, 松手再恢复正片原速率。
     ///   (旧实现取 max(2.0, 当前倍速), 长按开始时的档位会随正片倍速漂移, 与"固定三档"矛盾。)
     /// ★ 浮层与控制栏都读这个值, 保证"看到的倍速 = 实际切到的倍速"。
     /// </summary>
@@ -729,10 +883,10 @@ public partial class PlayerWindow : FluentWindow
 
     /// <summary>
     /// 开始长按快进(改倍速)。见上方那段说明为什么用 SetRate 而不是 seek。
-    /// <paramref name="rate"/> 固定为 2x(<see cref="FastForwardRate"/>): 鼠标长按与键盘长按
-    /// 共用同一个默认档, 不再按"当前倍速"抬高。
+    /// ★ 起步档位取记住的档位(<see cref="RememberedFastForwardRate"/>), 两个入口
+    ///   (鼠标长按视频区 / 长按快进键)共用这一个入口, 不再各自持有写死的默认值。
     /// </summary>
-    private void StartFastForward(float rate = FastForwardRate)
+    private void StartFastForward()
     {
         if (_closing || _mp == null) return;
         // 直播没有"加速往前放"这回事(本来就一直在最新处); 播完了也没有
@@ -742,10 +896,10 @@ public partial class PlayerWindow : FluentWindow
         catch { _rateBeforeFastForward = 1.0f; }
         if (_rateBeforeFastForward <= 0) _rateBeforeFastForward = 1.0f;
 
-        // ★ 2026-11-21(用户指定): 固定 2x 起步, 不记忆上一次长按里选过的档位。
-        //   注意这意味着正片本身已经 >2x 时, 长按会先"降"到 2x(松手恢复原速) ——
-        //   用户明确要的是"固定三档 + 默认 2x", 而不是旧版的 max(2.0, 当前)。
-        _fastForwardTarget = rate;
+        // ★ 2026-11-28(issue #131): 起步档位 = 记住的档位(第一次是 2x)。
+        //   正片本身已经 >3x 时, 长按仍会切到记住的这一档(松手恢复原速) ——
+        //   与旧版 max(2.0, 当前) 的区别是: 这里的档位来自**用户上次的选择**, 不随片源漂移。
+        _fastForwardTarget = RememberedFastForwardRate;
 
         // ★ 2026-11-21: 清掉滚轮累计余量 —— 长按期间滚轮改为切档(见 OnVideoAreaMouseWheel),
         //   把上一次调音量攒下的零头带进来, 会让"刚滚一下"立刻跳一档, 手感像误触。
@@ -775,8 +929,10 @@ public partial class PlayerWindow : FluentWindow
         // 同 StartFastForward: 先落定弹幕时钟, 再改速率
         SyncDanmakuClockRate(back);
         try { _mp.SetRate(back); } catch { /* 播放器已失效 */ }
-        // "不记忆"的另一半: 收尾把档位复位成默认 2x, 下次长按一定从 2x 起步
-        _fastForwardTarget = FastForwardRate;
+        // ★ 2026-11-28(issue #131): 收尾**不再**把档位抹回 2x, 而是重新同步成记住的档位 ——
+        //   它此刻应该就是刚才切到的那个值(切档时已写回配置)。这样既保持了"这个字段只描述
+        //   本次长按"的语义, 又不会把用户的偏好覆盖掉。
+        _fastForwardTarget = RememberedFastForwardRate;
         // 控制栏倍速指示跟着回到原值(与 StartFastForward 的临时提速对称)。
         // ★ 不传参数: 读播放器**实际**速率, 万一上面 SetRate 失败(片源切换中)也不会显示成
         //   "已经恢复了"而实际还在临时倍速上。
@@ -801,28 +957,4 @@ public partial class PlayerWindow : FluentWindow
         if (_isFastForwarding) StopFastForward();
         HideSpeedOsd();
     }
-
-    // --- SponsorBlock(跳过社区标注的赞助 / 片头片尾片段) ---
-    // 原始数据(未过滤, 含所有类别)与"按当前设置挑出来的"分开存:
-    // 用户在设置页改类别时, 用原始数据就能立刻重算, 不必再问一次第三方服务。
-    private IReadOnlyList<SponsorSegment> _sponsorRaw = Array.Empty<SponsorSegment>();
-    private IReadOnlyList<SponsorSegment> _sponsorActive = Array.Empty<SponsorSegment>();
-
-    /// <summary>
-    /// 已经处理过的片段 UUID(自动跳过过的, 以及被用户「撤回」的)。
-    /// 处理过就不再自动跳 —— 否则用户一点撤回就又被跳走, 撤回等于无效。
-    /// </summary>
-    private readonly HashSet<string> _sponsorHandled = new(StringComparer.Ordinal);
-
-    /// <summary>最近一次自动跳过的片段(「撤回」要用它算回到哪一秒)</summary>
-    private SponsorSegment? _lastSkipSeg;
-    private DispatcherTimer? _skipNoticeTimer;
-
-    /// <summary>
-    /// 本次取片段请求的取消源: 换片 / 关窗要能立刻掐掉, 别让上一个视频的查询继续跑。
-    /// </summary>
-    private CancellationTokenSource? _sponsorCts;
-
-    /// <summary>片段剩余不足这么多毫秒时不跳: 跳到片段末尾只前进一点点, 反而像画面抽了一下</summary>
-    private const long SponsorMinRemainMs = 500;
 }

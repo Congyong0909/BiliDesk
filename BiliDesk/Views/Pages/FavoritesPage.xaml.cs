@@ -25,6 +25,15 @@ public partial class FavoritesPage : UserControl
     /// <summary>懒加载: 只在首次显示时拉一次, 避免每次切页都重新请求</summary>
     private bool _loadedOnce;
 
+    /// <summary>
+    /// 卡片墙分帧填充器(2026-11-29): 首屏 / 每页 20 条都按每帧小批生成容器,
+    /// 不再在一次布局里同步生成整页卡片。只建一次、永驻(与首页/分区页同一套)。
+    /// </summary>
+    private DeferredFill? _fill;
+
+    /// <summary>分帧填充每帧首批生成多少张(与首页 <c>FillChunkSize</c> 同量级)。</summary>
+    private const int FillChunkSize = 24;
+
     /// <summary>夹子集合变化的订阅目标(切 DataContext 时退订旧的)</summary>
     private System.Collections.ObjectModel.ObservableCollection<FavFolder>? _observedFolders;
 
@@ -50,10 +59,21 @@ public partial class FavoritesPage : UserControl
                 // 页面常驻 PageLayer, 切回来时不一定再发 ScrollChanged —— 按当前偏移补一次状态
                 BtnTopRefresh.UpdateForOffset(PageScroll);
             }
+            else
+            {
+                // ★ 2026-11-28: 被侧键 / Esc 退回上一级时页面只是 Collapsed, 浮层不会自己关
+                //   (它是独立窗口, 不跟随宿主可见性) —— 不收掉会在别的页面上悬着一块收藏夹浮层。
+                FolderMorePopup.IsOpen = false;
+                // 「更多」的 ContextMenu 同理: 独立弹出层, 页面隐藏时要主动收起。
+                if (BtnMoreActions?.ContextMenu != null) BtnMoreActions.ContextMenu.IsOpen = false;
+            }
         };
         // 纳入全局屏蔽(命中关键词的内容会被隐藏), 见 FilterService
         DataContextChanged += (_, e) =>
         {
+            // 换 DataContext = 换数据源: 旧填充器绑在旧 Items 上, 作废重建。
+            _fill?.Dispose();
+            _fill = null;
             if (_vm != null) _vm.ScrollToTopRequested -= OnScrollToTopRequested;
             _vm = e.NewValue as FavoritesViewModel;
             if (_vm != null)
@@ -84,6 +104,7 @@ public partial class FavoritesPage : UserControl
         HookFolderCollection();
         ScheduleOverflowUpdate();
         _sticky.SyncDeferred();
+        EnsureFill(Vm);
         // 已经拿到内容就不再重复请求(页面会被主窗口反复挂载/卸载);
         // 但"上次没登录 / 请求失败"这两种情况要再给一次机会, 否则用户登录后回到这一页
         // 只能看到旧错误提示, 必须手动点刷新。
@@ -96,6 +117,17 @@ public partial class FavoritesPage : UserControl
         }
         _loadedOnce = true;
         await Vm.LoadAsync();
+    }
+
+    /// <summary>
+    /// 保证卡片墙挂上分帧填充器(只建一次)。必须在首次 <see cref="FavoritesViewModel.LoadAsync"/>
+    /// **之前**调用 —— 填充器要能收到首次的 Reset 与随后整页 Add。
+    /// </summary>
+    private void EnsureFill(FavoritesViewModel vm)
+    {
+        if (_fill != null) return;
+        _fill = new DeferredFill(CardList, vm.Items, FillChunkSize);
+        _fill.Start();
     }
 
     /// <summary>
@@ -255,7 +287,6 @@ public partial class FavoritesPage : UserControl
     private void OnFolderPopupChipClick(object sender, RoutedEventArgs e)
         => FolderMorePopup.IsOpen = false;
 
-    /// <summary>右下角工具列的返回按钮: 历史/收藏/缓存的入口都在「我的」页, 统一回那里</summary>
     /// <summary>工具列二合一按钮: 顶部 = 刷新收藏, 下滑 = 回到顶部。</summary>
     private void OnTopRefreshClick(object sender, RoutedEventArgs e)
     {
@@ -268,8 +299,30 @@ public partial class FavoritesPage : UserControl
         if (Vm?.ReloadCommand.CanExecute(null) == true) Vm.ReloadCommand.Execute(null);
     }
 
+    /// <summary>
+    /// 「更多」按钮(2026-12-06): 左键弹出收藏夹管理菜单(新建 / 删除当前收藏夹)。
+    ///
+    /// ★ ContextMenu 不在可视树里, **不继承** DataContext —— 打开前必须显式把 DataContext
+    ///   指向 VM, 否则菜单项的 Command 绑定一个都解析不到(点了没反应)。
+    /// ★ 菜单放在按钮**左侧**弹出: 工具列贴着窗口右缘, 往右弹会跑出屏幕。
+    /// </summary>
+    private void OnMoreActionsClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { ContextMenu: { } menu } btn) return;
+        menu.DataContext = Vm;
+        menu.PlacementTarget = btn;
+        menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Left;
+        menu.IsOpen = true;
+    }
+
+    /// <summary>
+    /// 右下角工具列的返回按钮: 回"上一级"。
+    /// 目标与鼠标侧键 / Esc 一致(见 MainViewModel.ResolveBackTarget): 有来源页就回来源页,
+    /// 没有才回到入口页「我的」。
+    /// ★ 走 GoBackFromChild 而不是 Navigate: 这样刚离开的本页会进前进栈, 侧键前进能回来。
+    /// </summary>
     private void OnBackToMineClick(object sender, RoutedEventArgs e)
-        => App.MainVm.Navigate(PageKey.Mine);
+        => App.MainVm.GoBackFromChild(PageKey.Favorites);
 
     /// <summary>列表滚动: 吸顶位移 + 工具列按钮状态</summary>
     private void OnListScrollChanged(object sender, ScrollChangedEventArgs e)

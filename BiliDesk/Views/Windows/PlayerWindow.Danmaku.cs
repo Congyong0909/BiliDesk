@@ -202,6 +202,10 @@ public partial class PlayerWindow : FluentWindow
         var hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd == IntPtr.Zero) return false;
 
+        // ★★ 必须在进入原生缩放循环**之前**放宽窗口下限: 循环会在第一次 WM_GETMINMAXINFO 时
+        //   把 min track 缓存住(见 RelaxMinWidthForEdgeResize 的真机实测), 事后再改 MinWidth 无效。
+        RelaxMinWidthForEdgeResize(ht);
+
         // 手势状态全部作废: 缩放循环会把松开事件吃掉, 挂起的长按/单击不能再触发
         _singleClickTimer?.Stop();
         _longPressTimer?.Stop();
@@ -264,7 +268,22 @@ public partial class PlayerWindow : FluentWindow
         if (_closing || VideoAreaRoot == null) return;
         if (_isFullscreen || WindowState != WindowState.Normal) return;
 
-        VideoAreaRoot.Cursor = HitTestResizeEdge() switch
+        var ht = HitTestResizeEdge();
+
+        // 小窗上边缘拖动带: 左右边缘与左右上角仍属于缩放带, 指针要显示对应的缩放箭头;
+        // 其余上边缘区域是"按住移动窗口", 显示移动十字(见 OnVideoAreaMouseLeftDown)。
+        if (_isMiniWindow && MiniWindowDragEdge != null)
+        {
+            MiniWindowDragEdge.Cursor = ht switch
+            {
+                HtLeft or HtRight => Cursors.SizeWE,
+                HtTopLeft or HtBottomRight => Cursors.SizeNWSE,
+                HtTopRight or HtBottomLeft => Cursors.SizeNESW,
+                _ => Cursors.SizeAll,
+            };
+        }
+
+        VideoAreaRoot.Cursor = ht switch
         {
             HtLeft or HtRight => Cursors.SizeWE,
             HtTop or HtBottom => Cursors.SizeNS,
@@ -297,6 +316,25 @@ public partial class PlayerWindow : FluentWindow
     private void OnVideoAreaMouseLeftDown(object sender, MouseButtonEventArgs e)
     {
         if (IsTvPresentation) return;
+        // 小窗的上边缘是它的"标题栏"(2026-11-28): 按住即拖动窗口。
+        // ★ 必须排在 TryBeginEdgeResize 之前 —— 否则最上面 6px 会先被判成"拖上边缘改大小"。
+        // ★ 左上/右上角与左右边缘仍让给缩放(用户反馈角上拖不动大小): 只有上边缘中部才是拖动区,
+        //   压在缩放带上的按下会落到下面 TryBeginEdgeResize 去。
+        if (IsPointerOnMiniDragEdge)
+        {
+            var ht = HitTestResizeEdge();
+            if (ht is not (HtLeft or HtRight or HtTopLeft or HtTopRight))
+            {
+                e.Handled = true;
+                // 上一次单击的延迟播放/暂停与长按计时都要作废: 否则在 220ms 内接着按上边缘拖动,
+                // 那颗单击定时器会在拖动途中把视频暂停掉(与 TryBeginEdgeResize 的收尾同理)。
+                _singleClickTimer?.Stop();
+                _longPressTimer?.Stop();
+                StopActivationClickCompensation();
+                BeginMiniWindowDrag();
+                return;
+            }
+        }
         // 落在窗口边缘缩放带里的按下是"拖边缘改大小", 不算视频区手势(见 TryBeginEdgeResize)
         if (TryBeginEdgeResize()) { e.Handled = true; return; }
         if (_mp == null) return;
@@ -304,13 +342,35 @@ public partial class PlayerWindow : FluentWindow
         RestoreKeyboardFocus();
         // 点击控制栏(播放/清晰度/弹幕区域等)不作为视频区手势, 否则会误触发"单击暂停"
         if (ControlBar != null && ControlBar.IsMouseOver) return;
-        // 跳过提示条上的点击(「撤回」按钮)同样不算视频区手势 ——
-        // 它是覆盖层里除了控制栏之外唯一会吃掉左键的自绘元素, 不挡住就会"点撤回顺带切一次播放/暂停"。
-        if (SkipNoticeBorder != null && SkipNoticeBorder.IsMouseOver) return;
+        // 小窗的窗口控件上的按下同理(上边缘拖动带 / 还原 / 关闭各有各的处理,
+        // 见 PlayerWindow.MiniWindow.cs)
+        if (IsPointerOnMiniChrome) return;
         // ★ 弹层开着 ⇒ 这次按下属于浮层, 视频区手势**不起步**。
         //   这是整套防护的地基(见 _videoGestureActive 的说明): 不起步, 随后漏进来的
         //   那个孤立 Up 才会因为"没有配对 Down"而被丢掉。
         if (AnyPlayerPopupOpen) { _videoGestureActive = false; return; }
+        // ★★ 播完页可见时, 这一下默认属于页面内容(推荐卡 / 动作按钮 / 滚动条), 不是视频区手势。
+        //   必须不起步 ⇒ Up 时被当成"没有配对 Down"丢掉, 不会顺带触发
+        //   "单击 = 重播"(用户点一张推荐卡却原地重播, 是这个页面最容易踩的坑)。
+        //   ★ 不能 e.Handled = true: 按钮的 Click 要靠这次 Down/Up 配对, 吞掉就点不动了。
+        //   ★★★ 2026-12-06 用户反馈「播完页双击无法进出全屏」: 播完页也要保留"双击 = 全屏切换"。
+        //     只消费双击本身(不启动单击/长按), 并且只在**页面空白处**生效 —— 落在推荐卡/按钮上的
+        //     双击仍原样交给按钮(第一下点击多半已经把用户带到新视频了, 不该再顺手切一次全屏)。
+        if (_endPageVisible)
+        {
+            _videoGestureActive = false;
+            _suppressSingleClick = false;
+            if (e.ClickCount >= 2 && !IsEndPageInteractiveHit(e.OriginalSource as DependencyObject))
+            {
+                _suppressSingleClick = true;
+                _singleClickTimer?.Stop();
+                _longPressTimer?.Stop();
+                _longPressFired = false;
+                ToggleFullscreen();
+                e.Handled = true;
+            }
+            return;
+        }
         // 正常手势起步 ⇒ 撤掉"激活点击补偿"(见 PlayerWindow.VideoArea.cs 的 OnOverlayActivated)
         StopActivationClickCompensation();
         // 记下"这一下是我起的" —— Up 里靠它识别弹层余波
@@ -367,10 +427,16 @@ public partial class PlayerWindow : FluentWindow
         //   Up 当成弹层余波吞掉(Handled=true) ⇒ 进度条收不到松手 ⇒ _isSeeking 永远为真
         //   (进度条不再回写、控制栏不再自动隐藏)。所以这里必须先让路。
         if (_isSeeking) return;
+        // ★★ 播完页可见时, 这次 Up 属于页面内容(按钮的 Click 靠 Down/Up 配对触发)。
+        //   必须**不设 Handled** 直接放行: 下面那句"没有配对 Down 的 Up 一律吞掉"会把
+        //   Handled 置 true, 而这是隧道阶段 —— 冒泡的 MouseLeftButtonUp 被抑制后,
+        //   推荐卡/重播/点赞全部点不动(整页变成死的)。Down 那边已经不起步, 这里不必再管。
+        if (_endPageVisible) return;
         // 与 Down 对称: 控制栏上的点击不触发单击暂停
         if (ControlBar != null && ControlBar.IsMouseOver) return;
-        // ★ 与 Down 对称: 跳过提示条上的「撤回」点击也不触发单击暂停
-        if (SkipNoticeBorder != null && SkipNoticeBorder.IsMouseOver) return;
+        // ★ 与 Down 对称: 小窗控件上的松开要原样放给它的按钮(Button 的 Click 靠这一次 Up 触发),
+        //   在这里被当成"弹层余波"吞掉的话, 「还原」「关闭」就成了按不动的摆设。
+        if (IsPointerOnMiniChrome) return;
         // ★★ 弹层余波(2026-10-13 第三轮修正, 前两轮都没修对):
         //   关闭清晰度/弹幕弹层那一次点击, Down 被弹层 HWND 吃掉, 只有 Up 漏进视频区。
         //   实测它到达时 IsOpen 已 false、Mouse.LeftButton 已 Released、Closed 还没来
@@ -445,9 +511,13 @@ public partial class PlayerWindow : FluentWindow
         if (IsOnResizeEdge()) return;
         if (_mp == null) return;
         RestoreKeyboardFocus();
-        // 控制栏 / 跳过提示条上的右键不算视频区手势(与左键同款理由)
+        // 控制栏上的右键不算视频区手势(与左键同款理由)
         if (ControlBar != null && ControlBar.IsMouseOver) return;
-        if (SkipNoticeBorder != null && SkipNoticeBorder.IsMouseOver) return;
+        if (IsPointerOnMiniChrome) return;
+        // 播完页可见: 右键不该切"铺满窗口"(页面内容占满整个视频区, 那个开关在此时无意义)。
+        // ★ 必须显式清 _rightGestureActive 并**不设 Handled**: 与 Down 侧其它早退分支一致,
+        //   这次按下不算视频区手势, 后续那个 Up 会因为"没有配对 Down"被丢掉(不会误切铺满)。
+        if (_endPageVisible) { _rightGestureActive = false; return; }
         // 弹层开着 ⇒ 这一下属于浮层, 不起步(地基, 见方法说明)
         if (AnyPlayerPopupOpen) { _rightGestureActive = false; return; }
         _rightGestureActive = true;
@@ -473,6 +543,8 @@ public partial class PlayerWindow : FluentWindow
         if (!_rightGestureActive) { e.Handled = true; return; }
         _rightGestureActive = false;
         if (_closing) return;
+        // 播完页可见: 右键不切"铺满窗口"(与 Down 对称; 见 OnVideoAreaMouseRightDown)。
+        if (_endPageVisible) return;
         // 走**同一个开关**(与顶栏按钮共享 _isFillWindow, 不复制逻辑)
         ToggleFillWindow();
         e.Handled = true;
@@ -524,6 +596,11 @@ public partial class PlayerWindow : FluentWindow
     private void OnVideoAreaMouseMove(object sender, MouseEventArgs e)
     {
         if (IsTvPresentation) return;
+        // ★★ 2026-12-06 用户反馈「播完页无法呼出播放进度条」: 播完页同样要能唤出控制栏。
+        //   播完页把整块视频区盖住之后, 之前为了不遮挡页面内容把这一条也禁掉了 —— 结果
+        //   用户想拖回去重看一段时没有任何入口, 只能点重播从头来。现在照常"移动即显示"
+        //   并重置自动收起计时; 与播放态的唯一区别在隐藏判据上(见 ShouldHideControls):
+        //   播完页不在播放, 必须靠"鼠标静止后自动收起", 否则控制栏会永久压在页面上。
         if (_controlsHidden) ShowControls();
         if (ShouldHideControls()) StartControlsHideCountdown();
         else _controlsHideTimer?.Stop();
@@ -531,10 +608,27 @@ public partial class PlayerWindow : FluentWindow
         UpdateVideoAreaResizeCursor();
     }
 
-    /// <summary>现在是否处于"应该隐藏控制栏"的状态: 只在**播放中**自动隐藏。</summary>
+    /// <summary>
+    /// 播完页上这次点击是否落在可交互控件上(推荐卡 / 动作按钮 / 滚动条)。
+    /// ★ 只给「双击切全屏」做判据: 落在按钮上的双击属于按钮自己 —— 否则用户双击一张推荐卡
+    ///   会在"跳到新视频"的同时切一次全屏(第一下点击多半已经触发跳转了)。
+    /// </summary>
+    private static bool IsEndPageInteractiveHit(DependencyObject? source)
+    {
+        if (source == null) return false;
+        if (VisualTreeUtil.FindAncestor<ButtonBase>(source) != null) return true;
+        if (VisualTreeUtil.FindAncestor<ScrollBar>(source) != null) return true;
+        return false;
+    }
+
+    /// <summary>现在是否处于"应该隐藏控制栏"的状态: 播放中 / 播完页静止后自动隐藏。</summary>
     private bool ShouldHideControls()
     {
-        if (IsTvPresentation || _closing || _mp == null || !_mp.IsPlaying) return false;
+        if (IsTvPresentation || _closing || _mp == null) return false;
+        // ★ 播完页不在播放, 但控制栏是用户自己唤出来的, 必须能在鼠标静止后自动收起 ——
+        //   否则它会一直压在页面底部(这正是以前在这里加"播完页禁止唤出"的原因, 治标不治本)。
+        //   其它非播放态(暂停 / 未起播)保持常显: 用户多半正要操作。
+        if (!_mp.IsPlaying && !_endPageVisible) return false;
         if (QualityPopup != null && QualityPopup.IsOpen) return false;
         if (DanmakuAreaPopup != null && DanmakuAreaPopup.IsOpen) return false;
         if (SpeedPopup != null && SpeedPopup.IsOpen) return false;
@@ -569,7 +663,11 @@ public partial class PlayerWindow : FluentWindow
         _controlsHidden = true;
         _controlsHideTimer?.Stop();
         ControlBar.IsHitTestVisible = false;   // 隐形时不能再吃视频区的点击/滚轮
-        VideoAreaRoot.Cursor = System.Windows.Input.Cursors.None;
+        // ★ 播完页上必须保留箭头: 整页都是可点内容, 把指针设成 None 等于"摸黑点卡片"。
+        //   (ShowEndPage 也是把光标设成 Arrow; 这里不特判会在自动收起那一刻把指针藏掉。)
+        VideoAreaRoot.Cursor = _endPageVisible
+            ? System.Windows.Input.Cursors.Arrow
+            : System.Windows.Input.Cursors.None;
         var fade = new System.Windows.Media.Animation.DoubleAnimation(1, 0,
             TimeSpan.FromMilliseconds(180))
         { FillBehavior = System.Windows.Media.Animation.FillBehavior.Stop };
@@ -641,7 +739,7 @@ public partial class PlayerWindow : FluentWindow
             // ★ 传当前实际清晰度做默认档、传当前 cid(播放器手里就有, 不用再查详情),
             //   这样用户"看着 1080P 点下载"时菜单里默认就是 1080P。
             var saved = await DownloadActions.ShowAndDownloadAsync(
-                bvid, _currentCid, VideoTitleText.Text, _currentQn, this);
+                bvid, _currentCid, VideoTitleText.Text, _currentQn, this, _coverUrl);
             if (_closing) return;
             // 期间用户可能已经换片: 只给"还是当前这条"的按钮点绿
             if (saved != null && string.Equals(bvid, _currentBvid, StringComparison.Ordinal))
@@ -988,23 +1086,30 @@ public partial class PlayerWindow : FluentWindow
     private async Task LoadDanmakuAsync(long cid)
     {
         if (cid <= 0) return;
+        var generation = _loadGen;
         try
         {
             // 传视频总时长, 让接口只拉真正需要的分段(6 分钟一段), 长视频不再白拉几十个请求。
-            // 条数上限 6000: 覆盖绝大多数视频的完整弹幕量, 同时不至于让内存/排序压力过大。
-            var durationSec = _totalMs > 0 ? (int)(_totalMs / 1000) : 0;
-            var list = await Svc.Api.GetDanmakuAsync(cid, durationSec, 6000);
+            // ★ 2026-12-05: 条数上限随视频时长放宽 —— 原来固定 6000, 几小时的长视频
+            //   后半段弹幕会被整体丢弃(接口按时间序填满就停); 现在由 DanmakuQuota 决定上限,
+            //   超限时按段均分配额抽样, 保证整条时间轴上都有弹幕。
+            var durationSec = _totalMs > 0 ? (int)Math.Ceiling(_totalMs / 1000.0) : 0;
+            var max = DanmakuQuota.MaxForDuration(durationSec);
+            var list = await Svc.Api.GetDanmakuAsync(cid, durationSec, max);
             await Dispatcher.InvokeAsync(() =>
             {
-                if (_closing) return;
-                // 原始列表按时间排好序存下来, 供后续"改过滤设置立即重算"使用
+                if (_closing || generation != _loadGen || cid != _currentCid) return;
+                // 原始列表按时间排好序存下来, 供后续"改过滤设置立即重算"使用。
+                // ★ 接口返回的已经按时间排好(见 GetDanmakuAsync), 不必再 OrderBy 复制一份。
                 _danmakuRaw.Clear();
-                _danmakuRaw.AddRange(list.OrderBy(d => d.Time));
+                _danmakuRaw.AddRange(list);
 
                 _danmaku.Clear();
                 _danmaku.AddRange(ApplyDanmakuFilter(_danmakuRaw));
-                _indexInLib = 0;
+                _indexInLib = LowerBound(_danmaku, Math.Max(0, SafeReadTime() / 1000.0));
                 ResetLanes();
+                var last = _danmaku.Count == 0 ? 0 : _danmaku[^1].Time;
+                WriteLibVLCDebug($"[Danmaku] cid={cid} raw={list.Count} visible={_danmaku.Count} last={last:F1}s duration={durationSec}s\n");
             });
         }
         catch { /* 静默 */ }
@@ -1137,13 +1242,40 @@ public partial class PlayerWindow : FluentWindow
             ResetLanes();
         }
 
-        while (_indexInLib < _danmaku.Count && _danmaku[_indexInLib].Time <= currentSeconds)
+        // ★ 诊断标记(2026-12-05): 只在"这一次要连发很多条"时才打标记。
+        //   DispatchDanmaku 是高频路径(随 TimeChanged 走), 无条件打标记就变成每拍一次加锁 ——
+        //   那正是我们想避免的开销。真正会卡住的恰恰是"一次涌出几十条"的突发
+        //   (跳转 / 追帧 / 直播堆积), 所以按**实际发出的条数**分流:
+        //   正常播放每拍只发 0~2 条, 越过阈值才把这个标记挂上。
+        //   ★ 标记是**边发边挂**的(不预先扫一遍数条数): 预先扫会把这个热路径变成两趟,
+        //     而标记只对"已经发生的突发"有意义 —— 第 9 条发出时挂上就够用了。
+        IDisposable? burstScope = null;
+        var sent = 0;
+        try
         {
-            var item = _danmaku[_indexInLib];
-            AddDanmaku(item.Text, item.Mode, item.Time, item.Color);
-            _indexInLib++;
+            while (_indexInLib < _danmaku.Count && _danmaku[_indexInLib].Time <= currentSeconds)
+            {
+                if (sent == DanmakuBurstMarkThreshold)
+                    burstScope = DiagnosticsState.BeginUiOperation("弹幕突发上屏");
+
+                var item = _danmaku[_indexInLib];
+                AddDanmaku(item.Text, item.Mode, item.Time, item.Color);
+                _indexInLib++;
+                sent++;
+            }
+        }
+        finally
+        {
+            burstScope?.Dispose();
         }
     }
+
+    /// <summary>
+    /// 一次派发里发出多少条就认为发生了"突发", 给它挂上诊断标记(见 DispatchDanmaku)。
+    /// ★ 取 8: 正常 1x 播放每拍(约 100~500ms)只会发 0~2 条; 越过它说明发生了跳转、
+    ///   追帧或直播堆积 —— 那些正是"弹幕一涌而上"卡一下的时刻。
+    /// </summary>
+    private const int DanmakuBurstMarkThreshold = 8;
 
     /// <summary>二分查找第一条 time >= 目标时间的弹幕下标</summary>
     private static int LowerBound(List<RawDanmaku> list, double target)
@@ -1733,6 +1865,35 @@ public partial class PlayerWindow : FluentWindow
     private void OnUiFontChanged()
     {
         if (_closing) return;
+        // 视频区覆盖层(ForegroundWindow)不是 FluentWindow, 不跟窗口字体继承走;
+        // 不在这里同步, 换字体后控制栏弹层里的 RTL 字幕名会重新变成空白项。
+        if (_overlayKeyboardWindow != null) _overlayKeyboardWindow.FontFamily = UiFont.Current;
         ApplyDanmakuLook();
+    }
+
+    /// <summary>
+    /// 全局字号/行距变化(2026-12-05)。
+    ///
+    /// ★ 窗口本体的文字**不需要**这里处理: XAML 用的是 DynamicResource, 字典一改值
+    ///   WPF 自己就重新解析了。这里只补两处**代码算出来**的:
+    ///   ① 倍速 HUD 的档位文字(ApplySpeedOsdRow 每次整份覆盖 FontSize, 资源引用压不住);
+    ///   ② 弹幕层 —— 它在 LibVLC 的独立浮层可视树里, 且字号由 DanmakuFontScalePercent
+    ///      单独控制, **刻意不跟** 全局字号(弹幕大小是观看距离的事, 与界面可读性无关)。
+    ///      所以这里不动弹幕, 只记一条日志便于诊断。
+    /// </summary>
+    private void OnTextScaleChanged()
+    {
+        if (_closing) return;
+        SyncSpeedOsdChips(animate: false);
+
+        // 播完页互动按钮可能因窄窗收起; 字号变化后旧缓存宽度失效。
+        // 先恢复并清缓存, 布局后由 ApplyEndHeaderResponsive 按新字号重新判断,
+        // Background 优先级会在渲染前完成, 不会闪出一帧旧布局。
+        if (_endPageVisible && EndInteractionActions?.Visibility == Visibility.Collapsed)
+        {
+            SetEndInteractionActionsVisible(true);
+            _endInteractionActionsWidth = 0;
+        }
+        QueueEndHeaderRelayout();
     }
 }

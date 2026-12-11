@@ -8,7 +8,7 @@
         <Setter Property="Padding" Value="16,8" />
         <Setter Property="Margin" Value="4" />
         <Setter Property="MinHeight" Value="50" />
-        <Setter Property="FontSize" Value="22" />
+        <Setter Property="FontSize" Value="{DynamicResource Fs220}" />
         <Setter Property="HorizontalContentAlignment" Value="Center" />
         <Setter Property="VerticalContentAlignment" Value="Center" />
         <Setter Property="FocusVisualStyle" Value="{x:Null}" />

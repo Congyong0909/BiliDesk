@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -19,6 +19,8 @@ namespace BiliDesk.Services;
 /// </summary>
 public partial class ApiClient
 {
+    private const int DanmakuSegmentSeconds = 360;
+
     /// <summary>
     /// 获取视频弹幕(protobuf 段接口)。
     ///
@@ -47,14 +49,13 @@ public partial class ApiClient
 
         try
         {
-            const int segLen = 360; // B 站弹幕固定 6 分钟一段
             var segCount = durationSec > 0
-                ? Math.Max(1, (int)Math.Ceiling(durationSec / (double)segLen))
+                ? Math.Max(1, (int)Math.Ceiling(durationSec / (double)DanmakuSegmentSeconds))
                 : 20;
             segCount = Math.Min(segCount, 120); // 上限保护(12 小时)
 
             var segments = new List<RawDanmaku>[segCount];
-            var sem = new SemaphoreSlim(4); // 并发闸门: 同时最多 4 个段请求
+            using var sem = new SemaphoreSlim(4); // 并发闸门: 同时最多 4 个段请求
 
             var tasks = new List<Task>(segCount);
             for (var i = 0; i < segCount; i++)
@@ -82,25 +83,43 @@ public partial class ApiClient
             try { await Task.WhenAll(tasks).ConfigureAwait(false); }
             catch { /* 个别段失败无所谓 */ }
 
-            // 合并所有段并按时间排序
             var merged = new List<RawDanmaku>();
             foreach (var seg in segments)
                 if (seg is { Count: > 0 }) merged.AddRange(seg);
 
-            if (merged.Count == 0) return result;
-            merged.Sort((a, b) => a.Time.CompareTo(b.Time));
-
-            foreach (var d in merged)
-            {
-                if (result.Count >= max) break;
-                if (string.IsNullOrWhiteSpace(d.Text)) continue;
-                result.Add(d);
-            }
+            result = LimitDanmaku(merged, max);
         }
         catch (Exception ex)
         {
             App.ReportError(ex);
         }
+        return result;
+    }
+
+    internal static List<RawDanmaku> LimitDanmaku(IEnumerable<RawDanmaku> source, int max)
+    {
+        if (max <= 0) return new List<RawDanmaku>();
+        var sorted = source.Where(item => !string.IsNullOrWhiteSpace(item.Text)).OrderBy(item => item.Time).ToList();
+        if (sorted.Count <= max) return sorted;
+
+        // Reserve room for every occupied segment, then redistribute spare room from sparse segments.
+        var segments = sorted.GroupBy(item => (int)(item.Time / DanmakuSegmentSeconds))
+            .Select(segment => segment.ToList()).OrderBy(segment => segment.Count).ToArray();
+        var result = new List<RawDanmaku>(max);
+        if (max < segments.Length)
+        {
+            DanmakuQuota.SampleInto(sorted, max, result);
+            return result;
+        }
+
+        int remaining = max;
+        for (int i = 0; i < segments.Length; i++)
+        {
+            int quota = Math.Min(segments[i].Count, DanmakuQuota.PerSegmentQuota(remaining, segments.Length - i));
+            DanmakuQuota.SampleInto(segments[i], quota, result);
+            remaining -= quota;
+        }
+        result.Sort((a, b) => a.Time.CompareTo(b.Time));
         return result;
     }
 

@@ -220,6 +220,8 @@ public partial class PlayerWindow : FluentWindow
         // 与 UP 主主页同一套视觉: 已关注 = 浅灰底 + 次要色; 未关注 = 强调色实底白字。
         // 播放页没有 IsFollowed 绑定, 用 Tag 驱动样式里的 DataTrigger。
         if (BtnFollow != null) BtnFollow.Tag = _isFollowed ? "followed" : "follow";
+        // 播完页那颗关注按钮同源(同一个 _isFollowed), 只是配色写死白系(见 PlayerWindow.EndPage.cs)。
+        if (_endPageVisible) UpdateEndFollowButton();
     }
 
     private async void OnFollowClick(object sender, RoutedEventArgs e)
@@ -241,6 +243,7 @@ public partial class PlayerWindow : FluentWindow
 
     private void OnUpPageClick(object sender, RoutedEventArgs e)
     {
+        if (IsTvPresentation) { OpenTvCreator(); return; }
         if (_ownerMid <= 0) return;
         // 打开原生 UP 主主页(新窗口)
         var dispatcher = new NavigationDispatcher(this);

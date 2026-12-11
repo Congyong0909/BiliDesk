@@ -36,6 +36,10 @@
     <SolidColorBrush x:Key="FrostedPanelBrush" Color="#FFFFFF" />
     <!-- 悬停色。浅色主题下原来是纯白(= 和常态一样, 等于没有反馈), 压暗一点点才看得出来 -->
     <SolidColorBrush x:Key="CardBorderBrush" Color="#14000000" />
+    <!-- 吸顶胶囊 Tab 栏的描边(2026-12-10): CardBorderBrush 只有 8% 黑, 胶囊压在白底/亚克力上
+         几乎看不出边。用户要求给 tab 栏加一层描边 ⇒ 单独定义一档 20% 黑, 只给胶囊 Tab 用,
+         不动卡片 / 输入框这些本来就更轻的边框。 -->
+    <SolidColorBrush x:Key="TabCapsuleBorderBrush" Color="#33000000" />
     <!-- 悬停时的描边: 比常态深一档, 是"鼠标在手边"的主要视觉提示 -->
     <SolidColorBrush x:Key="DividerBrush" Color="#10000000" />
 
@@ -44,8 +48,8 @@
     <SolidColorBrush x:Key="TextSecondaryBrush" Color="#616161" />
     <SolidColorBrush x:Key="TextTertiaryBrush" Color="#909090" />
     <!--
-        TextOnAccentBrush / TextOnAccentSecondaryBrush 刻意不在这里定义:
-        它们必须跟随"当前强调色的亮度"变化, 由 ThemeService.ApplyAccent() 按 WCAG
+        TextOnAccentBrush 刻意不在这里定义:
+        它必须跟随"当前强调色的亮度"变化, 由 ThemeService.ApplyAccent() 按 WCAG
         对比度算出后写入 Application.Resources。
         如果在这里写死 #FFFFFF, 强调色偏浅时文字就会隐形(App.xaml 里保留了同名占位,
         避免 XAML 解析期找不到键, 但真正生效的值一律来自 ApplyAccent)。
@@ -98,9 +102,15 @@
     <SolidColorBrush x:Key="InputBorderBrush" Color="#22000000" />
 
     <!-- 特殊 -->
+    <!-- 分集列表左上角的「集序号」胶囊底色(2026-11-28 起只剩它还用这个键:
+         视频卡片的播放量/时长角标已改成纯白文字 + CoverBottomScrimBrush)。
+         它不在封面底部、没有渐变衬托, 去掉底就压不住浅色画面。 -->
     <SolidColorBrush x:Key="DurationBadgeBackgroundBrush" Color="#A6000000" />
     <SolidColorBrush x:Key="ToastBackgroundBrush" Color="#F2FFFFFF" />
     <SolidColorBrush x:Key="ToastBorderBrush" Color="#26000000" />
+    <!-- 底部加载小窗口: 浅色主题用半透明白底 + 深色文字，压在卡片封面上仍可读。 -->
+    <SolidColorBrush x:Key="LoadingCardBackgroundBrush" Color="#E6FFFFFF" />
+    <SolidColorBrush x:Key="LoadingCardBorderBrush" Color="#26000000" />
     <SolidColorBrush x:Key="InfoBarBackgroundBrush" Color="#E6FFFFFF" />
     <SolidColorBrush x:Key="PlaceholderBrush" Color="#0D000000" />
 

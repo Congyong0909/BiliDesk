@@ -29,6 +29,7 @@ public partial class DownloadWindow : FluentWindow
     private readonly long _cid;
     private readonly string _title;
     private readonly int _preferredQn;
+    private readonly string _cover;
 
     private DownloadOptions? _options;
     private DownloadQualityOption? _selected;
@@ -38,17 +39,29 @@ public partial class DownloadWindow : FluentWindow
     public VideoDownloadRequest? Request { get; private set; }
 
     /// <param name="preferredQn">默认选中的清晰度(播放器传当前实际清晰度; 列表页传设置里的默认画质)</param>
-    public DownloadWindow(string bvid, long cid, string? title, int preferredQn)
+    /// <param name="cover">封面地址(2026-12-04 新增): 窗口顶部预览 + 写进下载记录</param>
+    public DownloadWindow(string bvid, long cid, string? title, int preferredQn, string? cover = null)
     {
         InitializeComponent();
         _bvid = bvid;
         _cid = cid;
         _title = title ?? "";
         _preferredQn = preferredQn;
+        _cover = cover ?? "";
 
         TitleText.Text = string.IsNullOrWhiteSpace(_title) ? "下载视频" : _title;
+        RefreshCover();
         RefreshPathText();
         Loaded += OnLoadedOnce;
+    }
+
+    /// <summary>头部封面缩略图: 有封面就贴, 没有就显示占位图标。</summary>
+    private void RefreshCover()
+    {
+        var hasCover = !string.IsNullOrWhiteSpace(_cover);
+        CoverBox.Visibility = hasCover ? Visibility.Visible : Visibility.Collapsed;
+        CoverPlaceholder.Visibility = hasCover ? Visibility.Collapsed : Visibility.Visible;
+        if (hasCover) Cover.SetSource(CoverBox, _cover);
     }
 
     /// <summary>
@@ -242,6 +255,13 @@ public partial class DownloadWindow : FluentWindow
             FallbackHint.Visibility = Visibility.Collapsed;
         }
 
+        // 头部元信息: 时长 + 档位数(让用户在选之前对"这条视频有什么"有个预期)
+        var parts = new System.Collections.Generic.List<string>(2);
+        if (options.DurationMs > 0)
+            parts.Add("时长 " + VideoItem.FormatSeconds((int)Math.Round(options.DurationMs / 1000.0)));
+        parts.Add($"{options.Qualities.Count} 个可选清晰度");
+        MetaText.Text = string.Join(" · ", parts);
+
         UpdateFileNameText();
     }
 
@@ -252,22 +272,25 @@ public partial class DownloadWindow : FluentWindow
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        left.Children.Add(new TextBlock
+        var label = new TextBlock
         {
             Text = q.Label,
-            FontSize = 14.5,
             VerticalAlignment = VerticalAlignment.Center
-        });
+        };
+        // ★ 代码 new 出来的 TextBlock 是**局部值**, 不绑令牌就永远停在设计字号
+        //   (用户改字号时这一行不动 —— 2026-12-05 统一走 UiTextScale.BindFontSize)。
+        UiTextScale.BindFontSize(label, 14.5);
+        left.Children.Add(label);
         if (q.Qn >= 125)
         {
             // 8K / 杜比视界 / HDR: 提醒"下得下来但未必播得好", 免得用户以为文件坏了
             var warn = new TextBlock
             {
                 Text = "部分播放器可能不支持",
-                FontSize = 11,
                 Margin = new Thickness(8, 1, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
+            UiTextScale.BindFontSize(warn, 11);
             warn.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiaryBrush");
             left.Children.Add(warn);
         }
@@ -277,10 +300,10 @@ public partial class DownloadWindow : FluentWindow
         var right = new TextBlock
         {
             Text = string.IsNullOrEmpty(q.CodecLabel) ? q.SizeText : $"{q.CodecLabel} · {q.SizeText}",
-            FontSize = 12,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(12, 0, 0, 0)
         };
+        UiTextScale.BindFontSize(right, 12);
         // ★ 用 SetResourceReference 而不是 FindResource 取笔刷: 主题切换时颜色要跟着变,
         //   直接拿实例只是"当下这一帧的颜色"(见 MEMORY 里主题笔刷可变的那套机制)。
         right.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
@@ -370,6 +393,7 @@ public partial class DownloadWindow : FluentWindow
             Cid = _cid,
             Title = string.IsNullOrWhiteSpace(_title) ? _bvid : _title,
             Qn = _selected.Qn,
+            QualityLabel = BuildQualityLabel(_selected),
             UseMuxed = useMuxed,
             VideoUrls = useMuxed ? new List<string>() : new List<string>(_selected.VideoUrls),
             MuxedUrls = useMuxed ? new List<string>(_selected.VideoUrls) : new List<string>(),
@@ -378,9 +402,22 @@ public partial class DownloadWindow : FluentWindow
             EstimatedBytes = _selected.EstimatedBytes,
             EstimatedVideoBytes = _selected.EstimatedVideoBytes,
             EstimatedAudioBytes = _selected.EstimatedAudioBytes,
+            Cover = _cover,
             OpenFolderWhenDone = OpenFolderCheck.IsChecked == true
         };
         Close();
+    }
+
+    /// <summary>
+    /// 这一档的文件名标签(如 "1080P 高码率 HEVC")。
+    /// ★ 要把编码也带上: 同一档可能有 AVC 与 HEVC 两个版本, 文件名不区分就会互相覆盖。
+    /// </summary>
+    private static string BuildQualityLabel(DownloadQualityOption q)
+    {
+        var label = string.IsNullOrWhiteSpace(q.Label) ? "" : q.Label.Trim();
+        var codec = string.IsNullOrWhiteSpace(q.CodecLabel) ? "" : q.CodecLabel.Trim();
+        if (codec.Length == 0) return label;
+        return label.Length == 0 ? codec : label + " " + codec;
     }
 
     private void OnCancelClick(object sender, RoutedEventArgs e) => Close();

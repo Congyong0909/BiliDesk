@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Input;
 using System.Windows.Threading;
 using BiliDesk.Helpers;
+using BiliDesk.Models;
 using BiliDesk.Views.TV;
 
 namespace BiliDesk.Views;
@@ -16,6 +17,11 @@ public partial class PlayerWindow
     private const int TvQualityCommand = 1;
     private const int TvDanmakuCommand = 2;
     private const int TvSpeedCommand = 3;
+    private const int TvLikeCommand = 6;
+    private TvWatchTime _tvWatchTime = new();
+    private (long Aid, string? Account) _tvWatchVideo;
+    private bool _tvAutoLikeHandled;
+    internal SearchUserItem? TvRequestedCreator { get; private set; }
     private float _tvPlaybackRate = 1.0f;
     private int _tvRateEpoch = -1;
     private bool IsTvPresentation => _tvPlayback != null;
@@ -32,6 +38,7 @@ public partial class PlayerWindow
     internal void BeginTvPresentation(TvWindow owner)
     {
         if (IsTvPresentation) return;
+        TvRequestedCreator = null;
         if (_isFullscreen) ToggleFullscreen();
         if (WindowState != WindowState.Normal) WindowState = WindowState.Normal;
         TvDisplay.Place(this, TvDisplay.ForWindow(owner), fullscreen: false);
@@ -60,9 +67,13 @@ public partial class PlayerWindow
         if (_tvPlayback == null) return;
         CancelTvSeek();
         _tvPlayback.Hide();
+        TvToastBorder.Visibility = Visibility.Collapsed;
         ClearTvDolbyFallback();
         Activated -= OnTvActivated;
         _tvTheme = null;
+        _tvWatchTime = new TvWatchTime();
+        _tvWatchVideo = default;
+        _tvAutoLikeHandled = false;
         _tvCursor?.Dispose();
         _tvCursor = null;
         VideoAreaRoot.Children.Remove(_tvPlayback);
@@ -135,6 +146,7 @@ public partial class PlayerWindow
             Key.Enter => TvKey.Confirm, Key.Escape or Key.Back or Key.BrowserBack => TvKey.Back, _ => null
         };
         if (key == null) return args.Key == Key.F;
+        if (key == TvKey.Confirm && !FailOverlay.IsVisible && _tvPlayback.PressConfirm(args.IsRepeat)) return true;
         if (args.IsRepeat && key is TvKey.Confirm or TvKey.Back) return true;
         if (key == TvKey.Confirm && FailOverlay.IsVisible)
         {
@@ -144,7 +156,7 @@ public partial class PlayerWindow
             return true;
         }
 
-        switch (TvNavigation.PlayerAction(_tvPlayback.Layer, key.Value))
+        switch (TvNavigation.PlayerAction(_tvPlayback.Layer, key.Value, _tvPlayback.IsProgressFocused))
         {
             case TvPlayerAction.SeekBack: QueueTvSeek(-5_000); break;
             case TvPlayerAction.SeekForward: QueueTvSeek(5_000); break;
@@ -204,7 +216,54 @@ public partial class PlayerWindow
             new(TvDanmakuLabel, () => { ToggleDanmaku(); _tvPlayback?.UpdateLabel(TvDanmakuCommand, TvDanmakuLabel); }),
             new(TvSpeedLabel(ReadPlaybackRate()), ShowTvSpeeds),
             new("分 P", ShowTvParts),
-            new("选集", ShowTvEpisodes));
+            new("选集", ShowTvEpisodes),
+            new(TvLikeLabel, () => _ = SetVideoLikedAsync(!_isLiked), Hold: () => _ = RunTripleComboAsync()),
+            new("UP 主主页", OpenTvCreator));
+    }
+
+    private string TvLikeLabel => _isLiked ? "已点赞 · 长按三连" : "点赞 · 长按三连";
+
+    private void MaybeAutoLikeTvVideo()
+    {
+        if (!IsTvPresentation || _closing) return;
+        var video = (_aid, Svc.Session.Current.DedeUserID);
+        if (_aid > 0 && _tvWatchVideo != video)
+        {
+            _tvWatchTime = new TvWatchTime();
+            _tvWatchVideo = video;
+            _tvAutoLikeHandled = false;
+        }
+
+        if (_tvAutoLikeHandled) return;
+        var tick = Environment.TickCount64;
+        if (_aid <= 0 || !Svc.Session.HasLogin || !Svc.Settings.TvAutoLike || _isLocalPlayback ||
+            _isLive || _ended || _loadRunning || _switchingQuality || !_mp.IsPlaying ||
+            _isSeeking || _pendingSeekMs >= 0 || _tvSeekTarget >= 0 ||
+            _seekRecoveryTarget.HasValue || tick < _seekGraceUntil)
+        {
+            _tvWatchTime.Break();
+            return;
+        }
+
+        if (_tvWatchTime.Observe(tick, _mp.Time, ReadPlaybackRate()) && !_likeRequestInFlight && !_tripleComboBusy)
+        {
+            _tvAutoLikeHandled = true;
+            if (!_isLiked) _ = SetVideoLikedAsync(true, automatic: true);
+        }
+    }
+
+    private void SuppressTvAutoLike()
+    {
+        if (!IsTvPresentation) return;
+        _tvWatchVideo = (_aid, Svc.Session.Current.DedeUserID);
+        _tvAutoLikeHandled = true;
+    }
+
+    private void OpenTvCreator()
+    {
+        if (_closing || _loadRunning || _ownerMid <= 0) { OnToast("当前视频暂无 UP 主信息"); return; }
+        TvRequestedCreator = new SearchUserItem { Mid = _ownerMid, Name = _ownerName, Face = _ownerFace };
+        Close();
     }
 
     private string TvQualityLabel => $"画质 · {QualityText.Text}";

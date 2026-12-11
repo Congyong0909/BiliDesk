@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -19,13 +19,15 @@ using System.Windows.Threading;
 using BiliDesk.Helpers;
 using BiliDesk.Models;
 using BiliDesk.Services;
+using BiliDesk.Views.Controls;
+using BiliDesk.Views.Windows;
 using LibVLCSharp.Shared;
 using LibVLCSharp.WPF;
 using MediaPlayer = LibVLCSharp.Shared.MediaPlayer;
 
 namespace BiliDesk.Views;
 
-public partial class PlayerWindow : FluentWindow
+public partial class PlayerWindow : FluentWindow, ICommentCardHost
 {
     // ------------------------------------------------------------ 头像跳转 / 踩 / 回复 / 详情页发表
 
@@ -137,7 +139,7 @@ public partial class PlayerWindow : FluentWindow
     {
         try
         {
-            var (_, _, list) = await Svc.Api.GetReplyRepliesAsync(_aid, root.Rpid, pn: 1, ps: 20);
+            var (_, _, list) = await Svc.Api.GetReplyRepliesAsync(_aid, root.Rpid, pn: 1, ps: 20, upperMid: _ownerMid);
             if (_closing || list.Count == 0) return;
             // 重拉只覆盖第一页: 页码复位, "展开更多"重新可用(已加载的第 2 页会被第一页取代)
             root.RepliesNextPage = 2;
@@ -195,7 +197,7 @@ public partial class PlayerWindow : FluentWindow
         item.IsLoadingReplies = true;
         try
         {
-            var (_, _, more) = await Svc.Api.GetReplyRepliesAsync(_aid, item.Rpid, pn: item.RepliesNextPage, ps: 20);
+            var (_, _, more) = await Svc.Api.GetReplyRepliesAsync(_aid, item.Rpid, pn: item.RepliesNextPage, ps: 20, upperMid: _ownerMid);
             item.RepliesNextPage++;
             if (_closing) return;
             // 详情页已经关了(或换了一条线程): 不能再往这条线程里加回复 ——
@@ -234,7 +236,14 @@ public partial class PlayerWindow : FluentWindow
     {
         if (_closing || _aid <= 0) return;
         if ((sender as FrameworkElement)?.DataContext is not CommentItem item) return;
-        if (item.Rpid <= 0 || item.LikeBusy) return;
+        await ToggleCommentLikeAsync(item);
+    }
+
+    /// <summary>给一条评论点赞 / 取消点赞(右栏评论区与弹出卡片共用同一份实现, 避免分叉)。</summary>
+    private async Task ToggleCommentLikeAsync(CommentItem item)
+    {
+        if (_closing || _aid <= 0) return;
+        if (item == null || item.Rpid <= 0 || item.LikeBusy) return;
         if (!Svc.Session.HasLogin)
         {
             Svc.Toast.Show("请先登录后再点赞");
@@ -282,7 +291,14 @@ public partial class PlayerWindow : FluentWindow
     {
         if (_closing || _aid <= 0) return;
         if ((sender as FrameworkElement)?.DataContext is not CommentItem item) return;
-        if (item.Rpid <= 0 || item.LikeBusy) return;
+        await ToggleCommentDislikeAsync(item);
+    }
+
+    /// <summary>点踩 / 取消点踩(与 <see cref="ToggleCommentLikeAsync"/> 同一套乐观更新 + 回滚)。</summary>
+    private async Task ToggleCommentDislikeAsync(CommentItem item)
+    {
+        if (_closing || _aid <= 0) return;
+        if (item == null || item.Rpid <= 0 || item.LikeBusy) return;
         if (!Svc.Session.HasLogin)
         {
             Svc.Toast.Show("请先登录后再点踩");
@@ -320,6 +336,139 @@ public partial class PlayerWindow : FluentWindow
         {
             item.LikeBusy = false;
         }
+    }
+
+    // ------------------------------------------------------------ 删除评论(2026-11-28)
+
+    /// <summary>
+    /// 点评论操作行里「回复」右侧的删除图标。
+    ///
+    /// 权限有两个来源(与 B 站 web 端一致):
+    ///   · 评论是**自己发的** —— 任何稿件下都能删;
+    ///   · 自己是**本视频的 UP 主** —— 能删自己视频下别人的评论(含楼中楼回复)。
+    /// 入口显隐由 <see cref="CommentItem.CanDelete"/> 决定; 这里再判一次, 因为
+    /// 模板可能被复用到别的数据上下文上, 不能只靠 XAML 的 Visibility。
+    ///
+    /// 删除是**不可恢复**的操作, 所以先弹确认框。成功后直接从本地集合里摘掉,
+    /// 不整页重拉: 服务端主键已经失效, 本地移除的语义与重拉完全一致,
+    /// 还不会打断用户的滚动位置。
+    /// </summary>
+    private async void OnCommentDeleteClick(object sender, RoutedEventArgs e)
+    {
+        if (_closing || _aid <= 0) return;
+        if ((sender as FrameworkElement)?.DataContext is not CommentItem item) return;
+        await DeleteCommentAsync(item);
+    }
+
+    /// <summary>删除一条评论(右栏与卡片共用)。dialogOwner: 从卡片发起时传卡片窗, 确认框才盖在卡片之上。</summary>
+    private async Task DeleteCommentAsync(CommentItem item, Window? dialogOwner = null)
+    {
+        if (_closing || _aid <= 0) return;
+        if (item == null || item.Rpid <= 0 || !item.CanDelete || item.DeleteBusy) return;
+        if (!Svc.Session.HasLogin)
+        {
+            Svc.Toast.Show("请先登录后再删除评论");
+            return;
+        }
+
+        var mine = item.SelfMid > 0 && item.Mid == item.SelfMid;
+        var body = mine
+            ? "确定删除这条评论吗？删除后无法恢复。"
+            : "你是本视频的 UP 主，确定删除这条评论吗？删除后无法恢复。";
+        if (!ConfirmDialog.Show(body, "删除评论", "删除", owner: dialogOwner ?? this)) return;
+
+        var aidAtStart = _aid;
+        item.DeleteBusy = true;
+        try
+        {
+            var (ok, err) = await Svc.Api.DeleteCommentAsync(aidAtStart, item.Rpid);
+            if (_closing) return;
+            if (!ok)
+            {
+                Svc.Toast.Show(err ?? "删除评论失败");
+                return;
+            }
+            // 请求期间用户可能已经换片: 旧视频的删除结果不能套到新列表上
+            if (_aid != aidAtStart) return;
+            RemoveDeletedComment(item);
+            // 弹出的卡片正在展示这条 → 一并关掉, 免得残留一条已删除的内容
+            if (ReferenceEquals(_commentCardWindow?.Comment, item)) CloseCommentCard();
+            Svc.Toast.Show("评论已删除");
+        }
+        catch (Exception ex)
+        {
+            App.ReportError(ex);
+            if (!_closing) Svc.Toast.Show("删除评论失败");
+        }
+        finally
+        {
+            item.DeleteBusy = false;
+        }
+    }
+
+    /// <summary>
+    /// 删除成功后把条目从**本地界面**摘掉(服务端已经删了, 这里只做同步)。
+    ///
+    /// 分两种情况:
+    ///   · 楼中楼回复: 只在详情页里能点删除 —— 从线程根的 Replies 里移除,
+    ///     同步预览、回复总数与详情卡片(删的正好是详情焦点时退回线程根);
+    ///   · 顶层评论: 从根列表移除; 如果正开着它的详情页, 先退出详情再移除。
+    ///
+    /// ★ 不调 LoadCommentsAsync(force:true): 那会重建整份集合、滚动位置跳回顶部,
+    ///   而删除的语义只是"少一条", 本地摘掉即可。
+    /// </summary>
+    private void RemoveDeletedComment(CommentItem item)
+    {
+        if (item == null || item.Rpid <= 0) return;
+
+        // ① 楼中楼回复(详情页): 线程根还在, 且这一条确实在它的回复集合里
+        var root = _detailThreadRoot;
+        if (root != null && !ReferenceEquals(root, item) && root.Replies.Remove(item))
+        {
+            if (root.ReplyCount > 0) root.ReplyCount--;
+            // 列表页的楼中楼预览方框只放前 3 条: 删掉的若是其中一条, 要从后面补一条上来
+            root.SyncPreviewReplies();
+            root.NotifyRepliesChanged();
+            // 删掉的正好是详情页上方那张焦点卡片 → 退回线程根, 别留一张已删评论的卡片
+            if (ReferenceEquals(_detailFocus, item))
+            {
+                _detailFocus = root;
+                CommentDetailCard.Content = root;
+            }
+            // 回复目标被删了 → 输入框退回"回复这层楼", 否则会继续 @ 一个不存在的人
+            if (ReferenceEquals(_replyTarget, item))
+                SetReplyTarget(root, focus: false);
+            return;
+        }
+
+        // ② 顶层评论: 正在看它的详情页时先退回列表(CloseCommentDetail 会正常收尾)
+        if (IsCommentDetailOpen && ReferenceEquals(_detailThreadRoot, item))
+            CloseCommentDetail();
+
+        if (!_commentItems.Remove(item)) return;
+        _commentSeenRpids.Remove(item.Rpid);
+        // 根评论总数减一。接口没给总数(0)时保持 0, 提示文案回落到当前实际条数。
+        if (_commentTotal > 0) _commentTotal--;
+
+        var shownTotal = _commentTotal > 0 ? _commentTotal : _commentItems.Count;
+        CommentHint.Text = shownTotal > 0
+            ? $"共 {VideoItem.FormatCount(shownTotal)} 条评论"
+            : "暂无评论";
+        // 排序入口只在"还有内容"时保留; 删到空列表就一起收起来
+        UpdateCommentSortUi(visible: _commentItems.Count > 0 || IsCommentDetailOpen);
+        UpdateCommentMoreUi();
+        // 删掉的若是缓冲里还没展示的评论, 清理一下, 免得下一批又把它放回来
+        if (_commentPending.Count > 0)
+        {
+            var kept = _commentPending.Where(c => c.Rpid != item.Rpid).ToList();
+            if (kept.Count != _commentPending.Count)
+            {
+                _commentPending.Clear();
+                foreach (var c in kept) _commentPending.Enqueue(c);
+            }
+        }
+        // 内容不足一屏时补放下一批(删除后可能更矮了)
+        ScheduleCommentAutoLoad();
     }
 
     // ------------------------------------------------------------ 发表评论
@@ -364,30 +513,35 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private bool _composerExpanded;
 
-    /// <summary>输入框普通高度(两三行, 与旧版内嵌输入框一致)</summary>
-    private const double ComposerNormalHeight = 66;
-
-    /// <summary>输入框展开高度(约 9 行, 1000 字长评能整篇通读)</summary>
+    /// <summary>输入框固定展开高度(约 9 行, 1000 字长评能整篇通读)。
+    /// 静止高度由 XAML 的 MinHeight=66 决定, 跟随内容长高见 <see cref="ApplyComposerSize"/>。</summary>
     private const double ComposerExpandedHeight = 200;
 
     /// <summary>
-    /// 展开/收回输入框高度。
-    /// ★ 直接赋值 Height, 不做动画: 试过 DoubleAnimation, 探针/真机上都出现过"动画时钟
-    ///   未推进、Height 弹回原值"的不稳(WPF 高度动画依赖渲染节拍, 在面板刚展开/布局
-    ///   未稳时不可靠)。这里是功能性切换不是装饰, 行为确定性优先 —— 高度瞬变虽不如
-    ///   动画顺滑, 但 66↔200 的变化只发生在用户主动点击的那一下, 视觉可接受。
+    /// 应用输入框高度。
+    ///
+    /// ★★ 2026-11-28 起输入框**跟随内容自动长高**(XAML MinHeight=66 / MaxHeight=200):
+    ///   普通态不再钉死 66, 而是 Height=Auto, 写多长就长多高, 到 200 后框内滚动。
+    ///   所以展开按钮改成"固定展开"开关: 点开后高度钉在 200(内容很短也能整篇通读),
+    ///   再点一次回到跟随内容 —— 否则旧的 66↔200 定高会把自动长高整个盖掉。
+    ///
+    /// ★ 固定展开仍直接赋值 Height, 不做动画: 试过 DoubleAnimation, 探针/真机上都出现过
+    ///   "动画时钟未推进、Height 弹回原值"的不稳(WPF 高度动画依赖渲染节拍, 在面板刚展开/
+    ///   布局未稳时不可靠)。这里是功能性切换不是装饰, 行为确定性优先。
     /// </summary>
     private void ApplyComposerSize()
     {
         if (_closing || CommentDraft == null || ComposerExpandIcon == null) return;
-        var target = _composerExpanded ? ComposerExpandedHeight : ComposerNormalHeight;
-        ComposerExpandIcon.Text = _composerExpanded ? "\uE70E" : "\uE70D";  // 上下箭头互换
+        ComposerExpandIcon.Text = _composerExpanded ? "\uE70D" : "\uE70E";  // 上箭头=展开(内容向上长)
         var btn = BtnComposerExpand;
-        if (btn != null) btn.ToolTip = _composerExpanded ? "收回输入框" : "展开输入框, 写长评时能通读全文";
+        if (btn != null) btn.ToolTip = _composerExpanded
+            ? "取消固定展开, 改为跟随内容长高"
+            : "固定展开输入框, 写长评时能通读全文";
 
         // 先摘掉可能残留的旧高度动画(历史遗留防御: 早期版本用过动画), 再落本地值
         CommentDraft.BeginAnimation(HeightProperty, null);
-        CommentDraft.Height = target;
+        if (_composerExpanded) CommentDraft.Height = ComposerExpandedHeight;
+        else CommentDraft.ClearValue(HeightProperty);   // Auto: 由 XAML 的 Min/MaxHeight 约束
     }
 
     /// <summary>面板头行的"展开/收回"按钮</summary>
@@ -487,7 +641,7 @@ public partial class PlayerWindow : FluentWindow
         // 滚动自动收起可能正把整列按钮藏着(issue #89): 面板开了就得把 FAB 放出来 ——
         // 此刻它是「收起输入框」按钮, 藏着就没法关面板
         SetCommentFabBarHidden(false, animate: true);
-        CommentFabIcon.Text = "\uE74A";   // ChevronDown: 收起
+        CommentFabIcon.Text = "\uE70D";   // ChevronDown: 收起
         CommentFab.ToolTip = "收起评论框";
 
         var panel = CommentComposerPanel;
@@ -645,6 +799,246 @@ public partial class PlayerWindow : FluentWindow
                 UpdatePostCommentButton();
             }
         }
+    }
+
+    // ------------------------------------------------------------ 弹出式评论卡片(2026-12-04)
+    //
+    // ★ 与右栏评论详情**并存**: 右栏负责浏览/回复, 卡片只负责把单条评论当"图文动态"精读
+    //   (放大看图/读长文)。赞/踩/删就地执行并同步右栏(同一 CommentItem + INPC);
+    //   楼中楼在卡片里**保持展开**(自动补全, 与右栏评论详情一致), 回复输入仍交还右栏。
+
+    private CommentCardWindow? _commentCardWindow;
+
+    private void OnOpenCommentCardClick(object sender, RoutedEventArgs e)
+    {
+        if (_closing) return;
+        if ((sender as FrameworkElement)?.DataContext is not CommentItem item) return;
+        // 点楼中楼里某条回复的入口时, 卡片展示**整层楼**(线程根 + 全部回复), 而不是单条回复
+        OpenCommentCard(ThreadRootFor(item));
+    }
+
+    private void OpenCommentCard(CommentItem item)
+    {
+        if (_closing || item == null) return;
+
+        // ★ 2026-12-04 修"打开卡片不是秒开": 复用同一个 CommentCardWindow,
+        //   不再每次 new 一个 Window(AllowsTransparency + 阴影窗首次创建/解析 XAML 很慢)。
+        //   用户关掉卡片时 Closed 会把 _commentCardWindow 置空, 下次再新建。
+        var win = _commentCardWindow;
+        if (win == null)
+        {
+            win = new CommentCardWindow(item, this, this);
+            win.Closed += (_, _) =>
+            {
+                if (ReferenceEquals(_commentCardWindow, win)) _commentCardWindow = null;
+            };
+            _commentCardWindow = win;
+            try
+            {
+                win.Show();
+            }
+            catch (Exception ex)
+            {
+                App.ReportError(ex);
+                _commentCardWindow = null;
+                Svc.Toast.Show("打开评论卡片失败");
+                return;
+            }
+        }
+        else
+        {
+            // 换一条评论: 先把上一条线程的回复收回预览(内存), 再复用窗口重绑内容
+            var old = win.Comment;
+            if (old != null && old.HasReplies &&
+                !(IsCommentDetailOpen && ReferenceEquals(_detailThreadRoot, old)))
+                old.TrimRepliesToPreview();
+            win.SetComment(item);
+        }
+
+        // 卡片里楼中楼保持展开: 进来就把这条线程的回复自动补全(与右栏详情同一套)
+        if (item.HasReplies) _ = ExpandCardThreadAsync(item);
+    }
+
+    private void CloseCommentCard()
+    {
+        var win = _commentCardWindow;
+        _commentCardWindow = null;
+        if (win == null) return;
+        var comment = win.Comment;
+        // 真正销毁(切 tab / 关播放器), 不要走"隐藏复用"那条路
+        win.ReuseOnHide = false;
+        try { win.Close(); } catch { /* 关闭失败不影响播放器 */ }
+        // 卡片里自动补全的楼中楼收回到预览量(内存优化, 见 CommentItem.TrimRepliesToPreview)。
+        // ★ 右栏详情正开着同一条线程时不能收 —— 那是它在用的数据。
+        if (comment != null && comment.HasReplies)
+        {
+            if (!(IsCommentDetailOpen && ReferenceEquals(_detailThreadRoot, comment)))
+                comment.TrimRepliesToPreview();
+        }
+    }
+
+    /// <summary>
+    /// 换片时只**隐藏**卡片窗口而不销毁(2026-12-04, 修"打开卡片不是秒开")。
+    /// ★ 每换一个视频都 Close + 新建的话, 每次首次点开卡片都要重新造一个
+    ///   AllowsTransparency 顶层窗(明显慢)。藏起来复用, 下次点开几乎是瞬时的。
+    /// </summary>
+    private void HideCommentCardForReuse()
+    {
+        var win = _commentCardWindow;
+        if (win == null) return;
+        var comment = win.Comment;
+        try { win.Hide(); } catch { /* 隐藏失败就下次重建 */ }
+        if (comment != null && comment.HasReplies)
+        {
+            if (!(IsCommentDetailOpen && ReferenceEquals(_detailThreadRoot, comment)))
+                comment.TrimRepliesToPreview();
+        }
+    }
+
+    /// <summary>一条评论所属的线程根: 打开卡片/回复时用于定位右栏详情。</summary>
+    private CommentItem ThreadRootFor(CommentItem item)
+    {
+        if (_detailThreadRoot != null && _detailThreadRoot.Replies.Contains(item)) return _detailThreadRoot;
+        // 卡片自己展开的楼中楼: 回复对象在卡片根的 Replies 里, 根就是卡片展示的那条
+        var cardRoot = _commentCardWindow?.Comment;
+        if (cardRoot != null && cardRoot.Replies.Contains(item)) return cardRoot;
+        return item;
+    }
+
+    /// <summary>卡片是否仍显示着这条评论(异步补全/加载中途关闭或换条时据此收手)。</summary>
+    private bool IsCardShowing(CommentItem comment)
+        => _commentCardWindow is { IsVisible: true } w && ReferenceEquals(w.Comment, comment);
+
+    /// <summary>
+    /// 卡片里把一条线程的楼中楼**自动补全**(与右栏 ShowCommentDetail 后的行为一致):
+    /// 最多补 3 页(约 60 条), 剩下的交给卡片里的「展开更多回复」。
+    /// ★ 每页之间让出一帧: 一次实例化几十棵回复视觉树会卡 UI。
+    /// </summary>
+    private async Task ExpandCardThreadAsync(CommentItem root)
+    {
+        if (_closing || root == null || !root.HasMoreReplies) return;
+        if (root.IsLoadingReplies) return;
+        root.IsLoadingReplies = true;
+        try
+        {
+            var guard = 0;
+            while (!_closing && root.HasMoreReplies && guard++ < 3)
+            {
+                var added = await LoadOneReplyPageAsync(root);
+                if (added <= 0) break;
+                await Dispatcher.Yield(DispatcherPriority.Background);
+            }
+            if (!IsCardShowing(root)) return;
+            SortRepliesInPlace(root);
+            root.NotifyRepliesChanged();
+            root.SyncPreviewReplies();
+        }
+        catch (Exception ex)
+        {
+            App.ReportError(ex);
+        }
+        finally
+        {
+            root.IsLoadingReplies = false;
+        }
+    }
+
+    /// <summary>
+    /// 给一条线程补**一页**楼中楼, 返回新增条数(0 = 已无更多 / 被打断 / 失败)。
+    /// 卡片自动展开与「展开更多回复」共用。失败不抛出(卡片展示属锦上添花)。
+    /// </summary>
+    private async Task<int> LoadOneReplyPageAsync(CommentItem root)
+    {
+        if (_closing || root == null || root.Rpid <= 0) return 0;
+        if (!IsCardShowing(root)) return 0;
+
+        var aidAtStart = _aid;
+        var page = root.RepliesNextPage;
+        try
+        {
+            var (_, _, more) = await Svc.Api.GetReplyRepliesAsync(
+                aidAtStart, root.Rpid, pn: page, ps: 20, upperMid: _ownerMid);
+            if (_closing || _aid != aidAtStart) return 0;
+            if (!IsCardShowing(root)) return 0;
+
+            if (more.Count == 0)
+            {
+                // 服务端取不全: 用实际条数收口, 否则「展开更多」会一直挂着
+                root.ReplyCount = root.Replies.Count;
+                return 0;
+            }
+
+            root.RepliesNextPage++;
+            var seen = new HashSet<long>(root.Replies.Select(x => x.Rpid));
+            var added = 0;
+            foreach (var r in more)
+            {
+                if (r.Rpid > 0 && seen.Add(r.Rpid)) { root.Replies.Add(r); added++; }
+            }
+            return added;
+        }
+        catch (Exception ex)
+        {
+            App.ReportError(ex);
+            return 0;
+        }
+    }
+
+    // ---- ICommentCardHost: 卡片操作回到播放器既有的评论区逻辑 ----
+
+    async Task ICommentCardHost.ToggleLikeAsync(CommentItem item) => await ToggleCommentLikeAsync(item);
+
+    async Task ICommentCardHost.ToggleDislikeAsync(CommentItem item) => await ToggleCommentDislikeAsync(item);
+
+    async Task ICommentCardHost.DeleteAsync(CommentItem item)
+        => await DeleteCommentAsync(item, _commentCardWindow);
+
+    async Task ICommentCardHost.ShowMoreRepliesAsync(CommentItem item)
+    {
+        if (_closing || item == null || item.IsLoadingReplies) return;
+        if (!IsCardShowing(item)) return;
+        item.IsLoadingReplies = true;
+        try
+        {
+            var added = await LoadOneReplyPageAsync(item);
+            if (added > 0)
+            {
+                SortRepliesInPlace(item);
+                item.NotifyRepliesChanged();
+                item.SyncPreviewReplies();
+            }
+        }
+        finally
+        {
+            item.IsLoadingReplies = false;
+        }
+    }
+
+    void ICommentCardHost.Reply(CommentItem item)
+    {
+        if (_closing) return;
+        var root = ThreadRootFor(item);
+        CloseCommentCard();
+        if (TabComments != null) TabComments.IsChecked = true;
+        ShowCommentDetail(threadRoot: root, focus: item);
+        SetReplyTarget(item, focus: true, openPanel: true);
+    }
+
+    void ICommentCardHost.CloseCard() => CloseCommentCard();
+
+    // 播放器卡片保持原行为: 「回复」交回右栏评论详情; 不显示「打开出处」、不支持内联回复。
+    bool ICommentCardHost.SupportsInlineReply => false;
+    bool ICommentCardHost.SupportsOpenSource => false;
+
+    Task<(bool ok, string? err)> ICommentCardHost.PostReplyAsync(CommentItem target, string text)
+        => Task.FromResult<(bool, string?)>((false, "请在右侧评论详情里回复"));
+
+    void ICommentCardHost.OpenSource(CommentItem item) { /* 播放器卡片不需要 */ }
+
+    void ICommentCardHost.OpenUserSpace(long mid)
+    {
+        if (_closing || mid <= 0) return;
+        new NavigationDispatcher(this).OpenUserSpace(mid.ToString());
     }
 
 }

@@ -59,6 +59,9 @@ public partial class PlayerWindow : FluentWindow
 
     private bool _reportedIsPlaying;
 
+    /// <summary>已应用默认标签的稿件。切分 P 或重试仍在同一稿件, 保留用户手选的标签。</summary>
+    private string _infoTabBvid = "";
+
     /// <summary>
     /// 把"当前是否在播放"通知出去, 值没变就什么都不做。
     /// ★ 必须在 UI 线程调用 —— 所有调用点(Playing/Paused/EndReached 的派发体、OnClosing)
@@ -73,23 +76,65 @@ public partial class PlayerWindow : FluentWindow
     }
 
     /// <summary>
+    /// 待定位的评论(消息页「点击回复 → 在播放器里定位到这条评论」用, 2026-12-04)。
+    /// 0 = 没有待定位目标。换片时由 <see cref="ResetForNewMedia"/> 之后显式设置。
+    /// </summary>
+    private long _pendingFocusRpid;
+    private long _pendingFocusRootRpid;
+
+    /// <summary>
     /// 切换视频(用于 PlayerService 复用窗口场景): 停止当前播放, 加载新 bvid。
-    ///
-    /// ★ <paramref name="bangumi"/>: 番剧选集页带进来的整季分集表(2026-11-19)。
-    ///   传 null = 普通视频 ⇒ 清掉上一个番剧的选集上下文(点相关视频/卡片时都走这里)。
-    /// ★ 上下文必须在 ResetForNewMedia **之前**写好: 那个方法负责清每片状态,
-    ///   而这份选集表是**跨片保持**的(同一季连播几集都用它)。
     /// </summary>
     public void PlayVideo(string bvid, BangumiPlaylist? bangumi = null)
+        => PlayVideoCore(bvid, bangumi, 0, 0);
+
+    /// <summary>
+    /// 播放视频并定位到某条评论(消息页卡片点「回复」时调用)。
+    /// 复用窗口时也生效: 若本来就是这条视频在播, 不重新加载, 直接跳到评论区定位。
+    /// </summary>
+    public void PlayVideoAndFocusComment(string bvid, long commentRpid, long rootRpid)
+    {
+        if (_closing || string.IsNullOrEmpty(bvid)) return;
+        // 同一条视频正在播: 不必重载, 直接定位(否则会把正在看的位置冲掉)
+        if (bvid == _currentBvid && _mp.IsPlaying)
+        {
+            _pendingFocusRpid = commentRpid;
+            _pendingFocusRootRpid = rootRpid;
+            // 确保评论页在、且评论已加载(不然根评论定位没有列表可用)
+            if (TabComments != null && TabComments.IsChecked != true)
+                TabComments.IsChecked = true;
+            else if (!_commentsLoaded)
+                _ = LoadCommentsAsync();
+            _ = FocusPendingCommentAfterVideoReadyAsync();
+            return;
+        }
+        PlayVideoCore(bvid, null, commentRpid, rootRpid);
+    }
+
+    /// <summary>
+    /// <see cref="PlayVideo"/> / <see cref="PlayVideoAndFocusComment"/> 的共同实现。
+    /// ★ 聚焦目标必须在 <see cref="ResetForNewMedia"/> **之后**写: 那个方法会把每片状态清空。
+    /// </summary>
+    private void PlayVideoCore(string bvid, BangumiPlaylist? bangumi,
+        long focusRpid, long focusRootRpid)
     {
         if (_closing || string.IsNullOrEmpty(bvid)) return;
         if (bvid == _currentBvid && _mp.IsPlaying) return;
+        // 普通换片: 丢弃可能残留的「播放全部」待装配队列, 并结束上一次播放全部会话(2026-12-06)。
+        ResetAutoPlaySession();
+        EndPlayOrderSessionUi();
         try { _mp.Stop(); } catch { }
         _currentBvid = bvid;
         _isLocalPlayback = false;
         _isLive = false;
+        // ★ 诊断: 记下"正在放哪一路" —— 冻结现场的快照里要有它
+        //   (见 Services/DiagnosticsState)。
+        DiagnosticsState.Set("播放中视频", bvid);
+        DiagnosticsState.Note($"开始播放 {bvid}");
         SetBangumiPlaylist(bangumi);
         ResetForNewMedia();
+        _pendingFocusRpid = focusRpid;
+        _pendingFocusRootRpid = focusRootRpid;
         _ = LoadVideoAsync();
     }
 
@@ -175,18 +220,21 @@ public partial class PlayerWindow : FluentWindow
     }
 
     /// <summary>
-    /// 「展开/收起」那行文字的**唯一**写法点(文案 + 符号一起换方向)。
+    /// 「展开/收起」那行文字的**唯一**写法点(文案 + 箭头一起换方向)。
     ///
-    /// ★ 为什么单独抽出来: 符号(⌄/⌃)与文案必须在**同一次**调用里同步更新,
-    ///   而它们分属两个不同的对象(TextBlock 与 Run)。留在 UpdateDescFold 里就地写没问题,
-    ///   但一旦以后新增第二个入口(比如键盘快捷键/右键菜单)忘了改符号方向,
+    /// ★ 为什么单独抽出来: 文案与箭头(Path 的 Tag)必须在**同一次**调用里同步更新,
+    ///   而它们分属两个不同的对象(TextBlock 与 Path)。留在 UpdateDescFold 里就地写没问题,
+    ///   但一旦以后新增第二个入口(比如键盘快捷键/右键菜单)忘了改箭头方向,
     ///   就会出现"点了展开, 文字说收起、箭头还朝下"这种自相矛盾的按钮。
+    /// ★ 箭头是 Themes/Styles.xaml 里的 FoldChevronStyle: 一个**向下的 chevron**,
+    ///   展开时靠 Tag=True 触发 180° 翻转 —— 不是换成另一个字符, 所以两个状态的
+    ///   墨迹尺寸与基线完全一致(旧版 ⌄/⌃ 会上下跳)。
     /// </summary>
     private void ApplyDescFoldText()
     {
         if (BtnDescFoldLabel != null) BtnDescFoldLabel.Text = _descExpanded ? "收起简介" : "展开简介";
-        // ⌄ = 往下展开, ⌃ = 往上收起
-        if (BtnDescFoldGlyph != null) BtnDescFoldGlyph.Text = _descExpanded ? "⌃" : "⌄";
+        // Tag=True 时 FoldChevronStyle 把箭头翻 180°(朝上 = 收起)
+        if (BtnDescFoldGlyph != null) BtnDescFoldGlyph.Tag = _descExpanded;
         if (BtnDescFold != null) BtnDescFold.ToolTip = _descExpanded ? "收起简介" : "展开完整简介";
     }
 
@@ -317,6 +365,8 @@ public partial class PlayerWindow : FluentWindow
             //   "相关视频"下面是空的比不显示更糟(看着像功能坏了)。
             //   真的想给用户一个交代, 那该走 Toast, 而这属于后台补充信息, 不该打扰。
             if (showPanel) RelatedPanel.Visibility = Visibility.Collapsed;
+            // 保持位置的换片拿不到新推荐时，收起占位并按新内容夹取一次。
+            if (IsRestoringInfoScrollForCurrentVideo) QueueInfoScrollRestore(allowMoreRelated: false);
             // 只写 errors.txt 不弹窗: 相关视频是后台补充信息, 失败不该打断看片。
             // 包一层 Exception 是因为 App.ReportError 只收 Exception(它的唯一用途就是落盘),
             // 这里不去动那个公共签名 —— 加一个 string 重载会让人以为"失败可以不记录"。
@@ -330,11 +380,15 @@ public partial class PlayerWindow : FluentWindow
         //   优先级上它排在分P / 合集链之后 —— 前两者都接不上时才轮到相关视频。
         ApplyAutoPlayVideoChain(bvid, items);
 
+        // 播完页可能正显示着(用户在播完页上改了设置/换了片又重新播完): 推荐网格同步刷新。
+        if (_endPageVisible) RefreshEndRelated();
+
         if (showPanel)
         {
             // 先挂第一批(与旧行为一致: 打开播放器先看到 8 条, 不一下铺满 40 条)
             _relatedShown = Math.Min(RelatedPageSize, items.Count);
             AppendRelatedRange(0, _relatedShown);
+            if (IsRestoringInfoScrollForCurrentVideo) QueueInfoScrollRestore();
 
             // 相关接口(archive/related)与热门同构, 字段表里没有 is_followed:
             // 卡片先出来, 再异步补「已关注」标签(与搜索页同一套做法)。
@@ -400,6 +454,9 @@ public partial class PlayerWindow : FluentWindow
         if (!Svc.Settings.ShowRelatedVideos)
         {
             ClearRelatedPanel();
+            if (IsRestoringInfoScrollForCurrentVideo) FinishInfoScrollRestore(restoreOffset: false);
+            // 播完页同样要跟着收起推荐区(用户明确说过不想看推荐)。
+            if (_endPageVisible) RefreshEndRelated();
             return;
         }
         if (_isLive || _isLocalPlayback || string.IsNullOrEmpty(_currentBvid)) return;
@@ -432,6 +489,13 @@ public partial class PlayerWindow : FluentWindow
         //   也会触发本事件, 那种情况下弹层不该被关掉。
         if (ReferenceEquals(e.OriginalSource, sv) && Math.Abs(e.VerticalChange) > 0.5)
             ClosePagesPopup();
+        // 历史换片保持位置期间，占位高度与新列表的 extent 变化都是程序性的。
+        // 这时不能顺手补页/加载评论，否则会在恢复前继续改变新列表高度。
+        if (IsRestoringInfoScrollForCurrentVideo)
+        {
+            UpdateCommentBackToTop(sv);
+            return;
+        }
         // 回到顶部要先于"往上滚就返回"判定: 往上滚回阈值以内时它也要熄灭
         UpdateCommentBackToTop(sv);
         // issue #89: 向下滚时把右下角工具列淡出, 别让它一直压着评论最右侧几列字
@@ -594,6 +658,7 @@ public partial class PlayerWindow : FluentWindow
         if (_relatedItems.Count >= _relatedShown) return;
         if (_relatedItems.Count >= _relatedAll.Count) return;
         _relatedItems.Add(_relatedAll[_relatedItems.Count]);
+        if (IsRestoringInfoScrollForCurrentVideo) QueueInfoScrollRestore();
         if (_relatedItems.Count < _relatedShown) ScheduleRelatedReveal();
     }
 
@@ -625,8 +690,15 @@ public partial class PlayerWindow : FluentWindow
         _isLive = true;
         _liveRoomId = roomId;
         SetBangumiPlaylist(null);  // 直播间没有"番剧选集"这回事
+        // 直播不属于任何「播放全部」会话: 一并作废并收起播放顺序面板(2026-12-06)。
+        ResetAutoPlaySession();
+        EndPlayOrderSessionUi();
         ResetForNewMedia();
         if (!string.IsNullOrEmpty(roomTitle)) VideoTitleText.Text = roomTitle;
+        // 上/下一个视频(2026-11-25): 直播间和点播视频一样算"一条"。
+        // ★ 房名拿不到时用"直播间 {roomId}"兜底 —— 箭头 ToolTip 不能是一片空白。
+        NoteHistoryOpened(PlayerHistoryEntry.ForLive(roomId,
+            string.IsNullOrWhiteSpace(roomTitle) ? $"直播间 {roomId}" : roomTitle));
         _ = LoadLiveAsync(roomId);
     }
 
@@ -635,6 +707,13 @@ public partial class PlayerWindow : FluentWindow
     {
         ShowLoading("正在连接直播间…");
         FailOverlay.Visibility = Visibility.Collapsed;
+
+        // ★ issue #146: 这是一次新的直播连接会话 —— 作废还挂在 await 里的旧重连任务,
+        //   并把断流重连预算清零(用户重试/换房间不该继承上一轮的次数)。
+        _liveConnectionGen++;
+        _liveReconnectAttempts = 0;
+        _liveReconnectInFlight = false;
+        _livePlayingSince = 0;
 
         try
         {
@@ -683,7 +762,7 @@ public partial class PlayerWindow : FluentWindow
             // 主播信息面板同样并行, 晚一点回填不影响播放
             _ = LoadLiveRoomInfoAsync(roomId);
 
-            var (ok, err, url, actualQn, qualities) = await Svc.Api.GetLivePlayUrlAsync(roomId, _liveQn);
+            var (ok, err, url, actualQn, qualities, urls) = await Svc.Api.GetLivePlayUrlAsync(roomId, _liveQn);
             if (_closing) return;
             if (!ok || string.IsNullOrEmpty(url))
             {
@@ -693,6 +772,9 @@ public partial class PlayerWindow : FluentWindow
             }
             _lastPlayUrl = url;
             _lastAudioUrl = null;   // 直播是单流, 没有独立的音轨
+            // 记下全部候选线路: 之后断流重连要靠它轮换 host(见 PickNextLiveUrl)。
+            _liveUrlCandidates = urls;
+            _liveUrlIndex = 0;
 
             // 直播清晰度菜单: 以接口给的 g_qn_desc 为准(直播 qn 与点播不是同一套)
             _qualities.Clear();
@@ -723,6 +805,10 @@ public partial class PlayerWindow : FluentWindow
     {
         var liveCaching = BufferPolicy.Resolve(BufferMediaKind.Live, url, shortVideo: false,
             Svc.Settings.NetworkCachingMs, Svc.Settings.AutoBufferPolicy);
+        // ★ 2026-12-05: :live-caching 单独决策 —— 原来与 network-caching 同值,
+        //   直播又不进卡顿检测, 所以缓冲永远不会自适应; 现在按"断流重连次数"加深。
+        var liveStreamCaching = BufferPolicy.ResolveLiveCaching(url,
+            Svc.Settings.NetworkCachingMs, Svc.Settings.AutoBufferPolicy);
         var liveOptions = new List<string>
         {
             ":no-video-title-show",
@@ -732,7 +818,7 @@ public partial class PlayerWindow : FluentWindow
             ":http-reconnect",
             // 直播是持续流: 加大缓存, 别让 LibVLC 因为"看起来卡住"就早早判定结束
             ":network-caching=" + liveCaching,
-            ":live-caching=" + liveCaching
+            ":live-caching=" + liveStreamCaching
         };
 
         var media = new Media(_libVLC, new Uri(url), liveOptions.ToArray());
@@ -776,10 +862,15 @@ public partial class PlayerWindow : FluentWindow
         _isLocalPlayback = true;
         _isLive = false;
         SetBangumiPlaylist(null);  // 本地文件没有选集/连播
+        // 本地文件同样不属于「播放全部」会话: 作废会话并收起播放顺序面板(2026-12-06)。
+        ResetAutoPlaySession();
+        EndPlayOrderSessionUi();
         ResetForNewMedia();
         // 本地文件没有 bvid, 自然也没有相关视频
         ClearRelatedPanel();
         LoadLocalFile(path);
+        // 上/下一个视频(2026-11-25): 本地文件同样算"一条"(标题与 LoadLocalFile 保持一致)。
+        NoteHistoryOpened(PlayerHistoryEntry.ForLocal(path, Path.GetFileNameWithoutExtension(path)));
     }
 
     /// <summary>
@@ -823,7 +914,18 @@ public partial class PlayerWindow : FluentWindow
     private void ResetForNewMedia()
     {
         CancelTvSeek();
+        _tvPlayback?.CancelHold();
+        _tvWatchTime.Break();
         ClearTvDolbyFallback();
+        // 「N 人正在看」属于"这一条视频": 换片/进直播/开本地文件一律先停表并隐藏,
+        // 否则旧数字会挂在新片上, 或在直播/本地文件上残留一个无意义的人数。
+        StopOnlineViewers();
+
+        // 历史换片已在调用前写好新 bvid 并 BeginInfoScrollRestore，快照要保留；
+        // 其它换片入口(推荐卡/连播/合集/直播/本地)则必须作废旧快照并撤掉占位。
+        if (_infoScrollRestore is { } restore && restore.Bvid != _currentBvid)
+            CancelInfoScrollRestore();
+
         // ★ 自动连播: 换片就收掉倒计时。本条换片可能是连播自己发起的(已经停表, 幂等),
         //   更可能是用户手动换的 —— 后者若还留着倒计时, 它会在新片播到一半时突然换走。
         //   注意: 会话状态(队列/起点)**这里不清**, 由 EnsureAutoPlaySession 显式决定。
@@ -833,8 +935,14 @@ public partial class PlayerWindow : FluentWindow
         //   旧 input 的 EndReached/TimeChanged 可能在派发队列里排在新片加载之后才执行 ——
         //   不换代次的话, 它会用"上一条视频播完了"把刚起来的新片盖成「已播完」。
         _mediaEpoch++;
+        // 换片源(含进直播/开本地文件)立刻作废还挂在 await 里的旧头像回填 ——
+        // 否则上一条视频的头像会在新片/本地文件的兜底人形图标上盖回来。
+        _upAvatarGen++;
 
         _indexInLib = 0;
+        // 换片: 软解恢复的"稳定播放时长"重新计(见 NoteStablePlayback)。
+        _vodStableMs = 0;
+        _vodStableLastTick = 0;
         // 换片: 音频链路诊断重新记一次(每个片源一条, 见 LogAudioStateOnce)
         _audioStateLogged = false;
         // 「听视频」的音轨地址属于上一条视频 —— 不清的话换成新片时会拿旧音轨去播。
@@ -860,17 +968,6 @@ public partial class PlayerWindow : FluentWindow
         // 异步请求回来 —— 那中间几百毫秒里, 界面上挂着的还是**上一条**的推荐,
         // 用户一点就跳到一个跟当前标题完全对不上的视频。
         ClearRelatedPanel();
-        // SponsorBlock: 上一片的片段数据与"已处理"记录全部作废。
-        // 掐掉那个查询同样重要 —— 否则上一个视频的响应回来了会写进新视频的状态。
-        CancelSponsorFetch();
-        _sponsorRaw = Array.Empty<SponsorSegment>();
-        _sponsorActive = Array.Empty<SponsorSegment>();
-        _sponsorHandled.Clear();
-        _lastSkipSeg = null;
-        HideSkipNotice();
-        // 进度条上的旧色块也要立刻清掉: 本地文件/直播这两条路根本不会去取片段,
-        // 不主动刷新的话上一条视频的色块会一直挂在进度条上。
-        RenderSponsorMarks();
         _totalMs = 0;
         // 新的直播/视频都从服务端默认清晰度开始; 同一直播的重连/重播不经过这里, 会沿用上次选的档。
         _liveQn = 0;
@@ -882,6 +979,10 @@ public partial class PlayerWindow : FluentWindow
         CancelRemuxPrefetch();
         _ownerMid = 0;
         _commentsLoaded = false;
+        // 消息页的"定位评论"目标属于上一片: 换片默认清掉。
+        // ★ PlayVideoAndFocusComment 会在本方法**之后**重新写入, 不会被这里误清。
+        _pendingFocusRpid = 0;
+        _pendingFocusRootRpid = 0;
         // 评论翻页状态属于"上一条视频": 游标必须清, 否则新片会拿旧游标去要第二页,
         // 拿回来的是别人家评论。失败标记/防重入闸也一起复位。
         // ★ 代次 +1: 上一条视频在途的首屏/翻页请求回来时必须被丢弃。
@@ -921,6 +1022,8 @@ public partial class PlayerWindow : FluentWindow
         // 换片时把评论详情也收掉(tab 文案与返回链接一并还原),
         // 否则新片子一进来右侧就挂着上一条视频的评论详情页
         if (CommentDetailPanel != null) CloseCommentDetail();
+        // 弹出式评论卡片同样属于"上一条视频": 换片先把这张卡藏起来(不销毁, 下次秒开)
+        HideCommentCardForReuse();
         if (CommentList != null) CommentList.ItemsSource = null;
         if (CommentHint != null) CommentHint.Text = "加载评论中…";
         // 上一条视频没写完的评论草稿不能带到下一条去(用户点开新视频发现输入框里
@@ -929,6 +1032,10 @@ public partial class PlayerWindow : FluentWindow
         // 表情墙也是"上一条视频"的状态: 换片后还挂着表情面板会让人以为输入框里已经有内容
         CommentEmoteWall?.Close();
         _postingComment = false;
+        // 直播弹幕草稿与发送闸同属"上一条片源"(2026-11-28): 换片/换直播间不能把
+        // 上一间没发出去的话带过去, 也不能让新房间继承一个永远不释放的"发送中"状态。
+        _sendingLiveDanmaku = false;
+        LiveDanmakuDraft?.Clear();
         // 进度上报的节流状态也要重置, 让新视频的第一条云端历史能立刻落地
         Svc.HistorySync.Reset();
         // 直播弹幕连接属于"上一条片源": 换片/换直播间必须立即停。
@@ -973,12 +1080,19 @@ public partial class PlayerWindow : FluentWindow
         _resumeAfterSwitchMs = 0;
         _resumeByStartTime = false;
         _restoreTvQualityPosition = false;
+        _resumeIsSeekTarget = false;
+        _seekLandingActivity = default;
         _eofSeekRebuildTried = false;
         _eofFallbackToStartTried = false;
         _progressDragStartValue = 0;
         // 拖动气泡也要收: 换片时若正好在拖进度条, 气泡会带着上一条视频的时间留在屏幕上。
         _progressDragMoved = false;
         HideProgressDragHint();
+        // 进度条画面预览属于"这一片"(2026-11-29): 快照信息/帧坐标/在途令牌全部清掉,
+        // 并把图框收起来 —— 否则换片瞬间气泡上还挂着上一条视频的缩略图。
+        _thumbPreview.Reset();
+        SetThumbFrameVisible(false);
+        if (ProgressHintImage != null) ProgressHintImage.Source = null;
         HideVolumePctHint();
         // ★ 换片时若正按着进度条: 除了清标志, 还必须**放掉鼠标捕获并复位 _isSeeking**
         //   (2026-11-20 拖动改由代码接管后新增)。否则捕获会一直留在进度条上, 新片的
@@ -1003,14 +1117,13 @@ public partial class PlayerWindow : FluentWindow
         //   两个标记都设成"丢弃配对的松手"; 下一次按下(KeyDown / MouseDown)会自动复位。
         _videoGestureActive = false;
         _suppressSingleClick = false;
-        // 键盘长按 → 的 3x 与计时器同属"这一次手势": 换片必须停掉并复位
-        _rightKeyTimer?.Stop();
-        _rightKeyFast = false;
-        _rightKeyDiscardUp = true;
-        // 长按点赞三连的"抑制窗口"与在途闸属于上一片: 不清的话换片后 1.5 秒内的第一次
+        // 键盘长按快进的倍速与计时器同属"这一次手势": 换片必须停掉并复位
+        _forwardKeyTimer?.Stop();
+        _forwardKeyFast = false;
+        _forwardKeyArmed = false;
+        // 长按点赞三连的"抑制窗口"属于上一片: 不清的话换片后 1.5 秒内的第一次
         // 点赞会被 OnLikeClick 当成"长按三连松手那次 Click"吞掉(见 OnLikeClick)。
         _tripleComboAt = 0;
-        _tripleComboBusy = false;
         // "长按取消"的时间戳同理: 留着会让新片 1 秒内的第一次点赞被当成取消后的余波吞掉。
         _likePressCancelAt = 0;
         // 进度条立即归零(不走淡出): 新片子的第一次长按必须从 0 开始画(含确认阶段复位)。
@@ -1042,6 +1155,18 @@ public partial class PlayerWindow : FluentWindow
         _lastVoutSampleAt = -1;
         _voutGiveUpToasted = false;
         _voutStatsUnavailableLogged = false;
+        // 音频卡顿/掉线自愈(2026-11-29): 采样时刻、在途闸、放弃提示、统计不可用标记都属于"这一片"。
+        _audioPolicy.Reset();
+        _audioRecoveryInFlight = false;
+        _lastAudioSampleAt = -1;
+        _audioGiveUpToasted = false;
+        _audioStatsUnavailableLogged = false;
+        // 音频掉线兜底(2026-12-05, issue #150): 状态机/放弃提示/seek 静音计时同属"这一片"。
+        _audioOutagePolicy.Reset();
+        _audioOutageGiveUpToasted = false;
+        _seekMuteStuckSince = -1;
+        // 播放期内存回收节流(86b6c46 漏登记字段): 换片重新计, 否则新片要等上一片的冷却。
+        _lastPlaybackTrimCheck = 0;
         _backups.Clear();
         _playUrlDeadline = 0;
         _playUrlFetchedAt = 0;
@@ -1049,16 +1174,32 @@ public partial class PlayerWindow : FluentWindow
         _urlRefreshInFlight = false;
         _playUrlRefreshedAt = 0;
         _errorRecoveryTried = false;
+        // 直播断流自动重连(issue #146): 预算/在途闸/会话代次都属于"这一片",
+        // 换片必须复位 —— 否则上一间直播的重连任务会拿旧房间号去重连。
+        ResetLiveReconnectState();
         // 进度显示的两个基线一并清: 不清的话"尾部只进不退"钳制会把新片钉在上一片的旧进度上
         _anchorMs = -1;
         _displayedMs = -1;
-        if (EndOverlay != null) EndOverlay.Visibility = Visibility.Collapsed;
+        // 播完页同属"上一条视频"的界面内容: 换片瞬间收起(并放开背景位图引用)。
+        // ★ 走统一入口 HideEndPage, 不再裸赋值 EndOverlay.Visibility —— 那会漏掉
+        //   背景图引用、倒计时胶囊与 _endPageVisible 三个状态。
+        // ★ restoreControls 保持默认 true: ShowEndPage 收掉了控制栏, 换片后必须还回来,
+        //   否则新片起播时控件栏一直是隐形的(要等鼠标动一下才出现)。
+        HideEndPage();
+        // 动作栏的实测宽度随 HideEndPage 一起作废(2026-12-10): 留着上一片的宽度,
+        // 新片首次布局前 ApplyEndHeaderResponsive 会按旧宽度决定消息是否收起。
+        _endInteractionActionsWidth = 0;
         // 进度条默认可用; 直播那条路会再把它置灰
         if (ProgressSlider != null) ProgressSlider.IsEnabled = true;
         // 弹幕按钮的可用性取决于 _isLive / _isLocalPlayback, 调用方都已在这之前设好这两个标志
         UpdateDanmakuButton();
         // 直播看聊天列表, 点播看信息面板 —— 切换点就是换片源(调用方已设好 _isLive)
         UpdateLiveLayout();
+        if (_isLive || _isLocalPlayback)
+        {
+            _infoTabBvid = "";
+            if (TabIntro != null) TabIntro.IsChecked = true;
+        }
         // 「听视频」的可用性同样取决于那两个标志(直播/本地文件没有独立音轨)。
         // ★ 必须在 _isListenMode 已经确定之后调: 它内部会在"不支持聆听"时顺手退出聆听态,
         //   否则聆听遮罩会盖在一个根本没有音轨的本地文件上。
@@ -1168,6 +1309,12 @@ public partial class PlayerWindow : FluentWindow
         nameof(_totalMs), nameof(_lastKnownMs), nameof(_eofResumeCount), nameof(_lastEofResumeMs),
         nameof(_resumeAfterSwitchMs), nameof(_ended), nameof(_eofBlackActive), nameof(_anchorMs), nameof(_anchorWall),
         nameof(_displayedMs),
+        // 播完页(2026-12-05): 它的可见性属于"这一片" —— 换片必须收起(由 HideEndPage 统一做)。
+        //   登记在每片清单里, 否则 DEBUG 自检会点名"未登记字段"。
+        nameof(_endPageVisible),
+        // 动作栏的实测宽度(2026-12-10): 它是"这一片"的布局缓存, 换片由 ResetForNewMedia 归零,
+        //   否则新片在首次 ApplyEndHeaderResponsive 之前会拿上一片的宽度做可见性判断。
+        nameof(_endInteractionActionsWidth),
         // "播完后的跳转"那两个闸(见 SeekTo 里 _ended 的分支): 描述的是本片末尾那次操作
         nameof(_seekAfterEndedGuard),
         // 跳转看门狗
@@ -1177,11 +1324,13 @@ public partial class PlayerWindow : FluentWindow
         nameof(_seekRebuildTried), nameof(_seekBounceSeenMs), nameof(_seekBounceAt),
         nameof(_seekIssuedAt), nameof(_lastSeekTargetMs), nameof(_resumeByStartTime), nameof(_restoreTvQualityPosition),
         nameof(_seekRecoveryTarget), nameof(_seekMuxLookupInFlight), nameof(_lastStallRebuildHost), nameof(_stallResumeMs),
+        nameof(_tvSeekTarget),       // 电视遥控进度预览，换片时由 CancelTvSeek 取消
         nameof(_eofSeekRebuildTried), nameof(_progressDragStartValue),
         // ":start-time 定位没生效"的补救预算(2026-11-20): 属于"这一次重建"的态,
         // 换片必须复位, 否则下一条视频会少给一次兜底机会。
         nameof(_startTimeRebuildRetried), nameof(_rebuiltViaStartTime),
         nameof(_eofFallbackToStartTried),
+        nameof(_resumeIsSeekTarget),
         nameof(_progressDragMoved),
         nameof(_audioHealCheckAt),
         nameof(_volumeRestoreDeadline), nameof(_volumeRestoreTries),
@@ -1194,6 +1343,20 @@ public partial class PlayerWindow : FluentWindow
         // 画面输出冻结自愈(2026-11-22, issue #119): 采样时刻/在途闸/放弃提示都属于"这一片"。
         nameof(_lastVoutSampleAt), nameof(_voutRecoveryInFlight),
         nameof(_voutGiveUpToasted), nameof(_voutStatsUnavailableLogged),
+        // 音频卡顿/掉线自愈(2026-11-29): 采样时刻/在途闸/放弃提示/统计不可用标记都属于"这一片"。
+        nameof(_lastAudioSampleAt), nameof(_audioRecoveryInFlight),
+        nameof(_audioGiveUpToasted), nameof(_audioStatsUnavailableLogged),
+        // 音频掉线兜底(2026-12-05, issue #150): 放弃提示与 seek 静音计时同属"这一片"。
+        // (状态机 _audioOutagePolicy 是引用类型, 自检不审; ResetForNewMedia 里已 Reset 它。)
+        nameof(_audioOutageGiveUpToasted), nameof(_seekMuteStuckSince),
+        // ---- 2026-12-05 补登记(此前 86b6c46 新增字段漏登记, errors.txt 自检点名) ----
+        // 直播线路轮换 / 断流重连的预算与时刻(换片/换直播间必须复位, 见 ResetLiveReconnectState)。
+        nameof(_liveUrlIndex), nameof(_liveReconnectAttempts), nameof(_liveReconnectInFlight),
+        nameof(_livePlayingSince),
+        // 播放期内存回收的节流时刻 / 软解恢复的稳定时长: 都属于"这一片", 换片重新计。
+        nameof(_lastPlaybackTrimCheck), nameof(_vodStableMs), nameof(_vodStableLastTick),
+        // 评论"待定位 rpid"(从消息/分享进来时要求滚到某条评论): 属于上一条视频的目标, 换片必须清。
+        nameof(_pendingFocusRpid), nameof(_pendingFocusRootRpid),
         nameof(_playUrlDeadline), nameof(_playUrlFetchedAt),
         nameof(_urlRefreshAttemptAt), nameof(_urlRefreshInFlight),
         nameof(_playUrlRefreshedAt), nameof(_errorRecoveryTried),
@@ -1202,12 +1365,20 @@ public partial class PlayerWindow : FluentWindow
         nameof(_lastLaneCalcHeight),
         // 直播聊天列表的"跟随底部"开关: 每次换片源/换直播间都重新开始跟随
         nameof(_liveChatAutoScroll),
+        // 「听视频」在这条片源上可不可用(2026-11-29): 直播/本地没有独立音轨, 换片必须重算 ——
+        // 不清的话从本地文件换到普通视频, 胶囊会一直收着(直到下一次 UpdateListenButtonState)。
+        nameof(_listenUsable),
+        // 直播弹幕发送的在途闸(2026-11-28): 换片必须放开, 否则新直播间会一直"发送中"。
+        nameof(_sendingLiveDanmaku),
         // 直播弹幕的时钟模式与聊天批次计数(2026-11-17): 都属于"这一路片源"——
         //   _dmClockLive 不清的话切回点播后弹幕时钟不再校准(见 StopLiveDanmaku);
         //   _liveChatTickCounter 不清会让新直播间从一个随机的批次相位开始。
         nameof(_dmClockLive), nameof(_liveChatTickCounter),
         // 异步代次(旧请求回来时必须已作废)
         nameof(_remuxGen), nameof(_loadingGen), nameof(_kaomojiIndex),
+        // UP 主头像代次(2026-12-10): 换片源时必须 +1, 让上一条视频的头像回填作废。
+        //   (它是只增不清的单调计数, 登记在这里是为让自检知道"这个字段有归属"。)
+        nameof(_upAvatarGen),
         // 界面交互态
         nameof(_switchingQuality), nameof(_fillingQualityMenu), nameof(_updatingSlider),
         nameof(_commentsLoaded), nameof(_postingComment), nameof(_longPressFired),
@@ -1215,13 +1386,17 @@ public partial class PlayerWindow : FluentWindow
         // ★ _rateBeforeFastForward 也登记在这里 —— 它决定"松手恢复到几倍速",
         //   不跟着换片复位的话, 新片子的第一次长按会恢复到上一片记下的速率。
         nameof(_isFastForwarding), nameof(_rateBeforeFastForward),
-        // 长按快进的目标倍速(2026-11-03): 同属"这一次长按"的瞬时态, 换片必须复位。
+        // 长按快进的目标倍速(2026-11-03): 属于"这一次长按"的瞬时态。
+        // ★ 2026-11-28(issue #131): 它现在**已经不是**唯一的档位来源 —— 用户选的档位落盘在
+        //   SettingsStore.FastForwardRate, 每次长按开始时由 StartFastForward 现读。
+        //   所以这里清不清都不会丢用户的记忆; 保留登记是因为它仍然只描述"本次手势"。
         nameof(_fastForwardTarget),
-        // 键盘长按 → 的倍速标记(2026-11-12): 属于"这一次按键", 换片必须复位。
-        nameof(_rightKeyFast),
-        // 失焦作废后"吞掉这一次松手"的标记(2026-11-21): 同属这一次按键的瞬时态,
-        //   换片必须清 —— 否则新片的第一次 → 松手会被误吞(短按不跳)。
-        nameof(_rightKeyDiscardUp),
+        // 键盘长按"快进"键的倍速标记(2026-11-12; 2026-11-28 快捷键可配置后改名):
+        // 属于"这一次按键", 换片必须复位。
+        nameof(_forwardKeyFast),
+        // "这一次按下仍归快进管"的标记: 同属这一次按键的瞬时态, 换片必须清 ——
+        // 否则新片的第一次快进键松手会被误判成短按(或反过来吞掉应有的跳转)。
+        nameof(_forwardKeyArmed),
         nameof(_commentTotal),
         // 评论翻页(2026-11-08, issue #55): 游标/是否还有下一页/在途闸/失败标记都属于"这一片"
         nameof(_commentNext), nameof(_commentHasMore),
@@ -1255,9 +1430,9 @@ public partial class PlayerWindow : FluentWindow
         // 评论预取的滚动方向与"截断续排"闸(2026-11-20): 由 ResetCommentCardParts 归零 ——
         // 它们描述的是"这一份列表"的滚动历史, 换列表后必须重新判断方向。
         nameof(_commentScrollDirection), nameof(_commentPrefetchContinueScheduled),
-        // 长按点赞三连: "最近一次长按触发时刻"与在途闸都属于这一片 ——
+        // 长按点赞三连: "最近一次长按触发时刻"属于这一片 ——
         // 换片后必须复位, 否则上一片留下的 1.5 秒抑制窗口会吞掉新片的第一次点赞。
-        nameof(_tripleComboAt), nameof(_tripleComboBusy),
+        nameof(_tripleComboAt),
         // 长按进度条的两个量(2026-11-12): 按压起点与"已提交给三连"标记都是这一次点击的瞬时态。
         nameof(_likePressStartTick), nameof(_likePressCommitted),
         // 点击/长按取消判定: 按下时刻、"最近一次长按取消"时间戳、是否通过 0.5 秒确认,
@@ -1282,6 +1457,10 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private static readonly string[] PersistentFields =
     {
+        // 点赞与三连的在途请求跨片仍须串行，直到各自的 finally 释放。
+        nameof(_likeRequestInFlight), nameof(_likeStateRevision), nameof(_tripleComboBusy),
+        // 自动点赞按视频和账号计数，同一个视频的分 P 共用状态；倍速跟随这次电视播放会话。
+        nameof(_tvAutoLikeHandled), nameof(_tvPlaybackRate), nameof(_tvRateEpoch),
         nameof(_volumeCache),        // 音量是用户偏好, 换片不该重置
         nameof(_wheelAccum),         // 滚轮音量累计, 瞬时量
         nameof(_danmakuOn),          // 弹幕总开关是设置项
@@ -1305,6 +1484,13 @@ public partial class PlayerWindow : FluentWindow
         nameof(_fillingSpeedMenu),   // 填充倍速列表时抑制 SelectionChanged, 纯 UI 瞬时闸
         nameof(_hasNormalPlacement), nameof(_placementSettling), nameof(_hasPlacementSettleSample), // 常规几何快照与稳定期(2026-11-14 重做)
         nameof(_windowPlacementSaved), // 本次窗口是否已落盘几何
+        // ---- 2026-12-05 补登记(86b6c46 / 之前新增的窗口级字段, errors.txt 自检点名) ----
+        // 上次是否最大化、边缘缩放是否临时放宽 MinWidth: 都是窗口级显示/交互态, 换片不该清。
+        nameof(_windowWasMaximized), nameof(_edgeResizeMinWidthRelaxed),
+        // 直播连接代次(单调递增, 用来作废还挂在 await 里的旧重连任务 —— 与 _mediaEpoch/_loadGen 同理, 不能清)。
+        nameof(_liveConnectionGen),
+        // 播放缓存会话"每窗口只尝试建一次"的闸: 与窗口级的 _playCacheSession 配对, 换片不清。
+        nameof(_playCacheSessionTried),
         nameof(_seasonOpen),         // 合集面板的展开态: 用户开着面板连看几集是常态, 换片收起它很烦
         // ---- 2026-11-19 自动连播(见 PlayerWindow.Autoplay.cs) ----
         // ★ 一次连播会话本来就跨好几条视频, 所以这些字段**必须跨片保持**:
@@ -1317,10 +1503,26 @@ public partial class PlayerWindow : FluentWindow
         //   三个链则要活整场会话(分P 链每次加载都会按当前 P 重建)。
         nameof(_autoPlayPending), nameof(_autoPlayPageChain), nameof(_autoPlaySeasonChain),
         nameof(_autoPlayVideoChain),
+        // 「播放全部」(2026-12-06): 外部指定队列的会话标记与待装配队列, 同样要活整场会话。
+        nameof(_autoPlayForcedQueue), nameof(_pendingExternalQueue),
+        // 「播放顺序」面板(2026-12-06): 清单与展开态同样属于整场播放全部会话, 换片必须保持
+        // (清它的唯一入口是 EndPlayOrderSessionUi, 不在 ResetAutoPlaySession 里清 ——
+        //  后者在装配待队列时也会被调用, 那时不能抹掉刚建好的清单)。
+        nameof(_playOrderItems), nameof(_playAllOpen),
         // 番剧选集表(2026-11-19): 同一季连播几集都用它, 换片绝不能清 ——
         //   清了第二集就变成"普通视频", 选集面板与连播链一起消失。
         nameof(_bangumi),
         nameof(_isFillWindow),       // 「铺满窗口」是窗口级的显示模式(同 _isFullscreen), 换片不该把它弹回去
+        nameof(_isInfoExpand),       // 「详情栏展开」同理: 窗口级显示模式, 连看几集时用户就是只想看评论/简介
+        nameof(_infoExpandApplied),  // ApplyInfoPanelState 上一次套用的展开态(纯 UI 比对缓存, 换片会重算)
+        nameof(_isMiniWindow),       // 「小窗」同理: 窗口级的显示模式, 换片/连播下一集仍留在小窗里
+        // 「窗口置顶」(2026-12-05): 窗口级显示模式(同 _isFillWindow) —— 用户点了置顶连看几集,
+        //   换片不该把它弹回去。★ 不落盘, 只活在本次窗口里(用户明确要求)。
+        nameof(_alwaysOnTop),
+        // 「窗口太窄自动收起信息栏」(2026-11-29): 窗口级布局状态(同 _isFillWindow) ——
+        //   它由窗口宽度决定, 换片不该把信息栏弹回来(那时窗口还是那么窄, 弹回来又会立刻收起)。
+        //   判定与阈值见 PlayerWindow.Responsive.cs。
+        nameof(_isInfoAutoCollapsed),
         nameof(_commentSort),        // 评论排序是用户看评论的习惯(同 _seasonOpen): 选过一次就一直是那个顺序
         nameof(_isListenMode),       // 「听视频」是窗口级的播放模式(同 _isFullscreen): 换片不该把它弹回视频
         // hover 预览锁是"上一次操作的瞬时反馈"(750ms 自己过期, 与片源无关), 不属于任何一片
@@ -1347,9 +1549,15 @@ public partial class PlayerWindow : FluentWindow
         // 加载链代次与闸门: 换片时**故意不清** —— 新一次加载会自己 ++_loadGen 让旧的作废;
         //   清成 0 反而可能让旧任务的代次与新任务撞上。闸门由 LoadVideoAsync 的 finally 收敛。
         nameof(_loadGen), nameof(_loadRunning),
+        // 本地文件章节的读取代次(2026-11-28): 同 _loadGen —— 窗口级单调计数, 换片不清;
+        //   每次打开本地文件自己 ++, 后台读盘回来时用它判断"用户是不是已经换片了"。
+        nameof(_localChapterGen),
         // Media input 代次(2026-11-19): 窗口级**单调**计数, 换片不清 —— 它的语义正是
         // "换片要作废旧事件", 清回同一个值反而会让旧事件重新撞上。
         nameof(_mediaEpoch),
+        // 信息栏滚动恢复的代次(见 InfoScroll.cs): 同样是窗口级**单调**计数 ——
+        //   Begin/Cancel/Finish 各自递增, 用来作废已经排队的恢复回调; 换片不清。
+        nameof(_infoScrollRestoreGeneration),
         // 首帧计时器(引用类型, 自检本来也不审, 这里登记只是表明它是窗口级瞬态)
         nameof(_playWatch),
         // 弹幕滑杆的回灌闸门(2026-10-30): 构造期间必须保持 true 挡住 XAML 初始 Value 的写回;
@@ -1371,12 +1579,17 @@ public partial class PlayerWindow : FluentWindow
         //   换片时若清成 false, 那条在途链回来仍会按 loadGen 自行作废; 清了反而多一个
         //   "闸门被外力打开"的窗口, 让第二次点击另起一条链。
         nameof(_listenSwitching),
+        // 上/下一个视频(2026-11-25)的换片闸: 与 _listenSwitching 同类 —— async 停流期间的
+        //   防重入标记, 由自己的 finally 收尾。★ 特别注意**不能清**: ResetForNewMedia 正是在
+        //   这个闸门里面调用的, 清成 false 等于把闸门打开, 第二次点箭头会另起一条加载链。
+        nameof(_switchingHistory),
         // 「播放页」按钮的状态广播缓存: 它记的是"上一次通知出去的值", 换片时新片一开播
         //   就会由 UpdatePlayButton 重新收敛(暂停/停止 → 播放必有一次变化), 不需要清。
         nameof(_reportedIsPlaying),
-        // 字幕加载代次: 与 _mediaEpoch 同为**单调**计数, 换片时 CancelSubtitleFetch 自己 +1。
-        //   清回 0 反而可能让旧请求的代次与新请求撞上(正是它要防的事)。
-        nameof(_subtitleGen),
+        // 同一稿件换分 P 也走 ResetForNewMedia, 保留这个标记才不会再次套上默认标签。
+        nameof(_infoTabBvid),
+        // 字幕导出已有当前轨快照, 可能跨片保存。防重入闸由导出自己的 finally 收尾。
+        nameof(_subtitleExporting),
         // 背景材质的三个 resize 闸(见 VideoArea.cs): 全部挂在**窗口尺寸**上, 与片源无关。
         //   _backdropSuspendQueued 是"已排一次延迟停材质"的合并标记(回调自己复位);
         //   _backdropResizeArmed 是"首次定位已结束"的一次性闸门(只在 OnLoaded 后置 true);
@@ -1438,8 +1651,16 @@ public partial class PlayerWindow : FluentWindow
         "_contentLoaded",
     };
 
+    /// <summary>
+    /// "简单状态"字段名的缓存。字段集合在类型加载后就固定了, 而自检会在**每次打开播放器**时跑,
+    /// 没必要重复反射 ~500 个字段(DEBUG 下每次开窗的一笔固定开销)。
+    /// </summary>
+    private static readonly Lazy<string[]> StateFieldNameCache = new(CollectStateFieldNames);
+
+    private static IEnumerable<string> StateFieldNames() => StateFieldNameCache.Value;
+
     /// <summary>取本类里所有"简单状态"字段名(值类型 + string, 不含 UI 元素/集合/定时器/服务引用)</summary>
-    private static IEnumerable<string> StateFieldNames()
+    private static string[] CollectStateFieldNames()
     {
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
         return typeof(PlayerWindow).GetFields(flags)
@@ -1450,7 +1671,8 @@ public partial class PlayerWindow : FluentWindow
             .Where(f => f.FieldType.IsPrimitive || f.FieldType == typeof(string)
                         || f.FieldType.IsEnum
                         || f.FieldType == typeof(decimal) || f.FieldType == typeof(DateTime))
-            .Select(f => f.Name);
+            .Select(f => f.Name)
+            .ToArray();
     }
 
     /// <summary>
@@ -1490,6 +1712,12 @@ public partial class PlayerWindow : FluentWindow
             var media = new Media(_libVLC, path, FromType.FromPath);
             if (_closing) { media.Dispose(); return; }
             _lastPlayUrl = path;
+            // 本地缓存可能由下载器写入了 chpl 章节: 直接读文件, 不请求接口。
+            // 老缓存没有章节时返回 false, _chapters 保持空, 行为与以前一致。
+            // ★ 读盘放后台线程: moov 上限 64MB, 在 UI 线程同步读会卡住界面并推迟起播。
+            //   读完再回 UI 线程落地, 用 _localChapterGen 作废"用户已经换片"的结果。
+            var chapterGen = ++_localChapterGen;
+            _ = LoadLocalChaptersAsync(path, chapterGen);
             // 本地文件是单文件源, seek 一次到位(与 durl 合流单流同性质)
             _isReliableSeekSource = true;
             PlayMedia(media);
@@ -1500,9 +1728,45 @@ public partial class PlayerWindow : FluentWindow
         }
     }
 
+    /// <summary>
+    /// 后台读本地文件的 chpl 章节, 读完回 UI 线程落地。
+    ///
+    /// ★ 为什么不在 <see cref="LoadLocalFile"/> 里同步读: 那是 UI 线程, moov 上限 64MB,
+    ///   同步读既卡界面又推迟起播(本地文件是"打开就能看"的场景)。
+    /// ★ 为什么用代次而不是"文件还在不在": 用户在这几十毫秒里可能已经换了片或关了窗口 ——
+    ///   老章节盖到新片上就是串台(与字幕/在线章节同款防串闸)。
+    /// </summary>
+    private async Task LoadLocalChaptersAsync(string path, int gen)
+    {
+        try
+        {
+            // Task.Run 里读盘; await 之后回到 UI 线程(捕获了 UI 同步上下文)。
+            var read = await Task.Run(() =>
+            {
+                var ok = Mp4ChapterReader.TryRead(path, out var list, out _);
+                return (ok, list);
+            });
+            if (!read.ok || read.list.Count == 0) return;
+
+            if (_closing || gen != _localChapterGen || !_isLocalPlayback) return;
+            ApplyChapters(read.list);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine("[Player] 读取本地章节失败: " + ex.Message + "\n");
+        }
+    }
+
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
-        if (TabIntro != null && IntroPanel != null) TabIntro.IsChecked = true;
+        // ★ 软件缩放(issue #161): 倍率一变, 信息栏列宽与窗口下限都要跟着重算。
+        //   订阅放在这里(而不是构造函数)才能保证**晚于**基类的订阅: 基类 FluentWindow 在
+        //   SourceInitialized 里订阅同一事件、只负责重施 LayoutTransform; 先变换、后列宽,
+        //   中间那一拍不会用"新列宽 + 旧变换"排出错误布局。
+        //   ★ 先 -= 再 +=: 防御性写法, 窗口若被复用再次触发 Loaded 也不会重复订阅。
+        Svc.Settings.LayoutChanged -= OnLayoutChangedForInfoPanel;
+        Svc.Settings.LayoutChanged += OnLayoutChangedForInfoPanel;
+        if (TabIntro != null && TabComments?.IsChecked != true) TabIntro.IsChecked = true;
         UpdateButtonState();
         // 窗口是复用的: 按当前状态(铺满/常规)同步一次信息栏与窗口最小尺寸
         ApplyInfoPanelState();
@@ -1521,6 +1785,12 @@ public partial class PlayerWindow : FluentWindow
         // 「铺满窗口」按钮的字形初值: XAML 里写的是"进入前"那个字形(E9A6), 这里按实际状态
         // 再同步一次 —— 窗口是复用的, 复用到一个"上次已铺满"的窗口时不能显示成未铺满。
         UpdateFillWindowButton();
+        // 「详情栏展开」把手同理(2026-11-28): 复用到"上次已展开"的窗口时箭头要朝右。
+        UpdateInfoExpandButton();
+        // 「窗口置顶」图钉同理(2026-12-05): 复用到"上次已置顶"的窗口时要把图钉点亮,
+        // 并把实际 Topmost 再套一次(状态是窗口级的, 换片不清)。
+        UpdateAlwaysOnTopButton();
+        ApplyTopmost();
         // ★ 这条路径(带 bvid 直接 new 出窗口)**不走 ResetForNewMedia**(与 ApplyPreferredQuality
         //   当年踩的是同一个坑), 所以「听视频」按钮的可用性也要在这里同步一次。
         //   位置在 LoadVideoAsync **之前**: UpdateListenButtonState 依赖 _isLive/_isLocalPlayback,
@@ -1529,9 +1799,20 @@ public partial class PlayerWindow : FluentWindow
         // 聆听态是跨窗口复用的窗口级模式: 复用一个"上次停在聆听态"的窗口时,
         // 顶栏按钮与遮罩都要还原成聆听态(否则按钮说"听视频"、实际播的是音轨)
         if (_isListenMode) ApplyListenMode(true);
+        // 上/下一个视频(2026-11-25): 历史是进程级的, 新窗口一打开就按现有的栈摆好箭头状态
+        // (随后的 LoadVideoAsync 会再记一次账并刷新)。
+        UpdateHistoryButtons();
         // 覆盖层窗口(VideoView 的 ForegroundWindow)这时才建出来 —— 把键盘处理也挂上去,
         // 否则点过一次视频/控制栏之后快捷键就全哑了(见 HookOverlayKeyboard 的说明)
         HookOverlayKeyboard();
+        // ★ 覆盖层窗口建好之后要**补一次**显隐同步(2026-11-28):
+        //   上面那句 ApplyInfoPanelState 跑在 HookOverlayKeyboard 之前, 那时
+        //   ForegroundWindow 还没建出来(反射拿不到), "详情栏展开 ⇒ 藏浮层"那一步被静默跳过了。
+        //   不补的话, 复用一个"上次停在展开态"的窗口时会看到左上角那条闪动的播放器边缘。
+        ApplyVideoOverlayVisibility(_isInfoExpand);
+        // ★ WM_NCHITTEST 钩子(2026-11-28): 让展开态的贴边把手不被系统缩放带吃掉。
+        //   必须在这里(Loaded)挂 —— 详见 HookNonClientHitTest 的说明。
+        HookNonClientHitTest();
         // ★ 2026-11-03: 尽早把视频宿主窗口治成近黑底(不等第一帧/Vout)。
         //   放在 Loaded 优先级: 此时 VideoView 的模板与原生宿主窗口已经建好;
         //   拿不到句柄也没关系, Vout/Playing 还会再调(见 StartVideoBackdropFix)。
@@ -1566,8 +1847,15 @@ public partial class PlayerWindow : FluentWindow
         //   没有这一道时, 连点两张卡片会跑两条完整的加载链, 后回来的那条会把画面/标题盖掉。
         var gen = ++_loadGen;
         _loadRunning = true;
+        if (_infoTabBvid != _currentBvid)
+        {
+            _infoTabBvid = _currentBvid;
+            // 消息里的评论链接比默认标签优先。同一稿件切分 P 时不抢用户当前的标签。
+            var tab = _pendingFocusRpid > 0 || Svc.Settings.OpenVideoOnComments ? TabComments : TabIntro;
+            if (tab != null) tab.IsChecked = true;
+        }
         var sw = Stopwatch.StartNew();
-        long tDetail = 0, tPlayUrl = 0, tRemux = 0, tSponsor = 0;
+        long tDetail = 0, tPlayUrl = 0, tRemux = 0;
 
         ShowLoading("正在获取视频信息…");
         FailOverlay.Visibility = Visibility.Collapsed;
@@ -1583,6 +1871,7 @@ public partial class PlayerWindow : FluentWindow
             {
                 // 现在 err 会带真实原因(接口码/异常), 不用再写死一句猜测的话
                 ShowFail(detailErr ?? "获取视频信息失败, 可能视频已删除或不可用");
+                if (IsRestoringInfoScrollForCurrentVideo) QueueInfoScrollRestore(allowMoreRelated: false);
                 return;
             }
             // ★ cid 优先级: 调用方指定的分P > pages[0]。
@@ -1590,9 +1879,16 @@ public partial class PlayerWindow : FluentWindow
             //   分P 换段那条路传具体 cid。
             _currentCid = cid > 0 ? cid : detail.Cid;
             _aid = detail.Aid;
+            // 进度条悬停预览(2026-11-29): 与后面的取流**并行**去拉快照, 不 await、不挡起播;
+            // 失败静默(没有预览而已)。用当前代次 gen, 换片后旧响应自动作废。
+            _ = LoadVideoShotAsync(gen, ResolveShotAid(), _currentCid);
             _ownerMid = detail.OwnerMid;
             _ownerName = detail.Owner;
             UpdateUiFromDetail(detail);
+            // 上/下一个视频(2026-11-25): 详情到手、cid 已确定 ⇒ 这一条**真的打开了**, 记进历史。
+            // ★ 放在这里而不是方法开头: 详情取不到 / 视频已删这些失败分支不该进历史。
+            NoteHistoryOpened(PlayerHistoryEntry.ForVideo(
+                _currentBvid, _currentCid, detail.Title, _bangumi));
             // 标签: 与字幕/相关视频同款, 后台取, 不挡起播(失败静默, 见 LoadVideoTagsAsync)
             _ = LoadVideoTagsAsync(gen, _currentBvid);
             // 合集数据在详情里就已经解析好了(见 ApiClient.GetVideoAsync), 这里零额外请求。
@@ -1602,26 +1898,39 @@ public partial class PlayerWindow : FluentWindow
             ApplySeason(ResolveSeasonForCurrentVideo(detail.Season));
             // 分P 同理, 零额外请求。放在 ApplySeason 之后: 两者抢的是同一块信息栏, 后写的赢。
             ApplyPages(detail.Pages);
+            // 「播放顺序」(2026-12-06): 刷新播放全部面板的高亮/文案与入口显隐。
+            // 放在 ApplySeason/ApplyPages 之后: 它们会按"是否播放全部会话"决定合集/分P 入口的显隐。
+            ApplyPlayOrderUi();
 
             if (_currentCid <= 0)
             {
                 ShowFail("无法获取视频 cid, 播放中止");
+                if (IsRestoringInfoScrollForCurrentVideo) QueueInfoScrollRestore(allowMoreRelated: false);
                 return;
             }
 
-            // ★ 评论区 Tab 是**窗口级状态**: 换片不会自动回到「简介」。
+            // ★ 评论标签可能在打开视频时按默认设置选中, 或从同稿件的上一分 P 保留下来。
             //   它已经处于选中态时 Checked 事件不会再触发, 新视频的评论就永远不加载 ——
             //   用户看到的就是"停在评论区、一片空白, 必须先点简介再点回来"(2026-10-30)。
             //   这里补一次(与取流并行, 不占起播时间)。
             WriteLibVLCDebug($"\n[Load] 详情就绪 aid={_aid} cid={_currentCid} tabComments={TabComments?.IsChecked}\n");
-            if (TabComments?.IsChecked == true) _ = LoadCommentsAsync();
+            if (_pendingFocusRpid > 0)
+            {
+                // 消息页「打开出处」带的定位目标: 确保切到评论页并做定位(评论列表/楼中楼)。
+                // ★ 已经在评论 tab 时 Checked 不会再触发, 必须显式再拉一次 —— 否则新视频
+                //   的评论根本没加载, 定位必然落空(用户看到的就是"没有高亮、要自己翻")。
+                if (TabComments != null && TabComments.IsChecked != true)
+                    TabComments.IsChecked = true;   // 触发 TabComments_Checked → LoadCommentsAsync
+                else
+                    _ = LoadCommentsAsync();
+                _ = FocusPendingCommentAfterVideoReadyAsync();
+            }
+            else if (TabComments?.IsChecked == true)
+            {
+                _ = LoadCommentsAsync();
+            }
 
-            // ★ 片段查询**立刻发起, 与下面"取播放地址 / 合流下载"并行** ——
-            // 起播**不等它**(服务端首包实测 2.6s, 等了也拿不到); 回来得早才做开场空降,
-            // 否则由 500ms 心跳补跳(见 BeforePlayApplySponsorAsync)。
-            var sponsorTask = FetchSponsorSegmentsAsync();
-
-            // ★ 播放器信息(字幕轨 + 章节)**同样并行发起**(2026-11-15 / 2026-11-21):
+            // ★ 播放器信息(字幕轨 + 章节)**并行发起**(2026-11-15 / 2026-11-21):
             //   用的是刚定下来的 cid, 且**不 await** —— 轨道列表/章节晚几秒到完全没关系
             //   (本来就该等画面出来), 绝不能挡在起播前面。
             //   传本代次 gen: 用户连点两个视频时, 慢的那个响应不能盖到新视频上。
@@ -1732,16 +2041,11 @@ public partial class PlayerWindow : FluentWindow
             WriteLibVLCDebug(
                 $"\n[LoadVideo] bvid={_currentBvid} cid={_currentCid} qn={actualQn} url={url} audio={playAudio}\n");
 
-            // 片段数据: 只落地"已经回来"的结果 —— 绝不为它推迟起播(见 BeforePlayApplySponsorAsync)
-            await BeforePlayApplySponsorAsync(sponsorTask);
-            tSponsor = sw.ElapsedMilliseconds;
-            if (_closing || gen != _loadGen) return;
-
             // 起播耗时诊断: 每段都是**本段耗时**(不是累计), 与 [Playing] 的 first-frame 对齐看
             WriteLibVLCDebug(
                 $"\n[Timing] bvid={_currentBvid} detail={tDetail}ms " +
                 $"playurl={tPlayUrl - tDetail}ms remux={tRemux - tPlayUrl}ms " +
-                $"sponsor={tSponsor - tRemux}ms toPlay={sw.ElapsedMilliseconds}ms " +
+                $"toPlay={sw.ElapsedMilliseconds}ms " +
                 $"source={(local != null ? "local" : "remote")} qn={actualQn} " +
                 $"cdnWait=0\n");
 
@@ -1800,7 +2104,11 @@ public partial class PlayerWindow : FluentWindow
         }
         catch (Exception ex)
         {
-            if (!_closing && gen == _loadGen) ShowFail("加载失败: " + ex.Message);
+            if (!_closing && gen == _loadGen)
+            {
+                ShowFail("加载失败: " + ex.Message);
+                if (IsRestoringInfoScrollForCurrentVideo) QueueInfoScrollRestore(allowMoreRelated: false);
+            }
         }
         finally
         {
@@ -1876,6 +2184,19 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private Media BuildMedia(string url, string? audioUrl, long startMs = 0, bool recoveringStall = false)
     {
+        // ★ issue #67: 远端流的 URL 换成"本地回放缓存代理"(本地文件/直播不经过这里)。
+        //   代理把 libVLC 拉过的字节 tee 到磁盘, 回退到已看过位置时直接命中本地, 不再回源。
+        //   本地文件走 FromPath, 不能也不必经过代理; 直播走 PlayLive, 不经过本方法。
+        var mediaUrl = url;
+        var mediaAudio = audioUrl;
+        if (url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+        {
+            mediaUrl = TryRegisterPlayCacheUrl(url) ?? url;
+            if (!string.IsNullOrEmpty(audioUrl) &&
+                audioUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+                mediaAudio = TryRegisterPlayCacheUrl(audioUrl) ?? audioUrl;
+        }
+
         // B站 CDN 校验 Referer 和 User-Agent
         var options = new List<string>
         {
@@ -1936,7 +2257,7 @@ public partial class PlayerWindow : FluentWindow
             // (保留看门狗 + 重建兜底; avformat 只是把落点从"掉回开头"改善到 1~2s)
             _isReliableSeekSource = false;
             if (!string.IsNullOrEmpty(audioUrl))
-                options.Add(":input-slave=" + audioUrl);
+                options.Add(":input-slave=" + mediaAudio);
         }
 
         if (!url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
@@ -1963,7 +2284,36 @@ public partial class PlayerWindow : FluentWindow
         WriteLibVLCDebug($"[BufferPolicy] kind={kind} short={isShortVideo} nc={cachingMs}ms " +
                          $"auto={Svc.Settings.AutoBufferPolicy}\n");
         options.Add(":network-caching=" + cachingMs);
-        return new Media(_libVLC, new Uri(url), options.ToArray());
+        return new Media(_libVLC, new Uri(mediaUrl), options.ToArray());
+    }
+
+    /// <summary>
+    /// 把一条远端流交给播放缓存代理, 返回代理 URL; 不可用返回 null(调用方回退直连)。
+    ///
+    /// ★ 每窗口只尝试创建一次会话: 服务被禁用(环境变量 / 监听起不来)时 CreateSession 返回 null,
+    ///   之后不再反复尝试, 也不会重复刷日志。
+    /// ★ 缓存键是**原始 URL**, 所以同一 URL 的重建(含 :start-time 重跳)会复用同一份缓存。
+    /// </summary>
+    private string? TryRegisterPlayCacheUrl(string url)
+    {
+        try
+        {
+            if (_playCacheSession == null && !_playCacheSessionTried)
+            {
+                _playCacheSessionTried = true;
+                _playCacheSession = PlaybackCacheService.Instance.CreateSession();
+                WriteLibVLCDebug(_playCacheSession != null
+                    ? "[PlayCache] 会话已建立(远端流走本地回放缓存)\n"
+                    : "[PlayCache] 未启用(回退直连)\n");
+            }
+            return _playCacheSession?.Register(url);
+        }
+        catch (Exception ex)
+        {
+            _playCacheSessionTried = true;
+            WriteLibVLCDebug("[PlayCache] 注册失败(回退直连): " + ex.Message + "\n");
+            return null;
+        }
     }
 
     // ------------------------------------------------------------ 短视频本地合流(边播边下)
@@ -2111,13 +2461,16 @@ public partial class PlayerWindow : FluentWindow
         PubDateText.Text = detail.Pubdate > 0
             ? DateTimeOffset.FromUnixTimeSeconds(detail.Pubdate).LocalDateTime.ToString("yyyy-MM-dd")
             : "";
+        // 「N 人正在看」(2026-12-06): 发布日期右侧的实时在线人数 —— 起表并立即首拉一次。
+        // 放在这里(_currentCid/_aid 已就绪)而不是 LoadVideoAsync 开头: 首拉要用真实 cid。
+        RestartOnlineViewers();
         UpNameText.Text = string.IsNullOrEmpty(detail.Owner) ? "UP 主" : detail.Owner;
         UpDescText.Text = "UP 主 mid: " + detail.OwnerMid;
         DescText.Text = string.IsNullOrEmpty(detail.Desc) ? "这个 UP 主很懒, 什么都没写~" : detail.Desc;
         // ★ 换片 ⇒ 折叠态必须复位: 否则在 A 片点开简介, 换到 B 片时它是展开的,
         //   而 B 片简介很短 —— 展开按钮又不显示, 用户会以为"按钮坏了"。
         _descExpanded = false;
-        // 宽度可能还没变(信息栏固定 400px), SizeChanged 这次不会触发, 得主动判一次
+        // 宽度可能还没变(信息栏列宽只在软件缩放变化时才变), SizeChanged 这次不会触发, 得主动判一次
         UpdateDescFold();
 
         // 相关视频: 与详情一起取, 走后台, 不挡起播(见 LoadRelatedAsync 的代次闸门)
@@ -2159,16 +2512,35 @@ public partial class PlayerWindow : FluentWindow
 
     private async Task LoadUpAvatarAsync(string url)
     {
-        if (string.IsNullOrEmpty(url)) return;
+        // ★★★ 代次闸(2026-12-10 修"有些 UP 主头像不显示"):
+        //   这里以前比对的是 _mediaEpoch。它在每次 PlayMedia 起新 input 时都会 +1,
+        //   包括**本条视频自己的首次起播** —— 头像下载与取流是并行的, 起播快一点点,
+        //   慢到的头像就被当成"上一条的"丢掉了; 只有磁盘缓存已命中、秒回的头像才稳赢。
+        //   现在改用只随"头像目标变了"(发起新加载 / 换片源)推进的 _upAvatarGen。
+        var gen = ++_upAvatarGen;
+        // ★ 先清掉上一条视频的头像位图: 新片没有头像(url 为空)或加载失败时,
+        //   播完页会继续贴上一张 —— 那是**别人**的脸(与"换片残留"同一类 bug)。
+        _upAvatarBitmap = null;
+        if (string.IsNullOrEmpty(url))
+        {
+            // 新片没有头像: 信息栏也得从上一张换回兜底人形图标, 不能留着别人的脸。
+            UpAvatarBox.Background = (Brush)FindResource("AccentSoftFillBrush");
+            UpAvatarFallback.Visibility = Visibility.Visible;
+            return;
+        }
         // 头像只有 40px 显示, 按小尺寸解码省内存
         var img = await CoverLoader.LoadAsync(url, 80);
         if (img == null) return;
         await Dispatcher.InvokeAsync(() =>
         {
+            if (_closing || gen != _upAvatarGen) return;
             var brush = new ImageBrush(img) { Stretch = Stretch.UniformToFill };
             brush.Freeze();
             UpAvatarBox.Background = brush;
             UpAvatarFallback.Visibility = Visibility.Collapsed;
+            // 播完页那枚 44px 圆框复用同一份位图, 不重复下载/解码(见 PlayerWindow.EndPage.cs)
+            _upAvatarBitmap = img;
+            if (_endPageVisible) ApplyEndUpAvatar(img);
         });
     }
 

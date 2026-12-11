@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -71,6 +71,7 @@ public partial class PlayerWindow : FluentWindow
             }
 
             _closing = true;
+            CancelInfoScrollRestore();
             // 关闭后「播放页」按钮必须立刻收起(PlayerService 的 Closed 会再来一次兜底)。
             NotifyPlaybackStateChanged();
 
@@ -121,6 +122,12 @@ public partial class PlayerWindow : FluentWindow
             _isSeeking = false;
             if (ProgressSlider != null && ProgressSlider.IsMouseCaptured)
                 ProgressSlider.ReleaseMouseCapture();
+
+            // ★ 2026-12-09: 评论正文里的 @链接会留下鼠标捕获。窗口 Hide() 之后捕获仍在
+            //   这段隐藏期(后台拆解约 1 秒)里有效, 用户此时去点主窗口(比如 UP 主页的返回键),
+            //   点击会被重定向回播放器里那条链接 —— 表现为"返回点不动/又跳一次主页"。
+            //   关闭先从**本窗口**收掉, 不碰其它窗口正在进行的拖动。
+            MouseCaptureGuard.ReleaseFrom(this);
 
             // 先把覆盖层摘掉再隐藏窗口, 否则底部控制栏会以残影形式留在屏幕上
             EndTvPresentation(restoreDesktop: false);
@@ -199,6 +206,10 @@ public partial class PlayerWindow : FluentWindow
     private void OnClosed(object? sender, EventArgs e)
     {
         _closing = true;
+        // 兜底: 正常路径已经在 OnClosing 里收过, 这里覆盖构造中途失败等非正常关闭路径。
+        MouseCaptureGuard.ReleaseFrom(this);
+        // 弹出式评论卡片是播放器的附属窗: 播放器关闭时一并关掉(owned 窗也会自动关, 这里显式兜底)
+        CloseCommentCard();
         // 后台合流任务要停: 窗口都没了, 下完也没地方切(而且它还在往磁盘写)
         CancelRemuxPrefetch();
         // ★ 全部定时器在这里统一停 —— 漏掉任何一个都会让整个窗口漏掉(见 StopAllTimers 的说明)
@@ -216,6 +227,10 @@ public partial class PlayerWindow : FluentWindow
             try { _mp?.Dispose(); } catch { }
             try { VideoView?.Dispose(); } catch { }
         }
+        // 播放缓存(issue #67): 视频窗口关闭 = "整条视频结束", 此时才清掉本窗口的本地缓存。
+        // 放在原生播放器释放之后: 确保代理上不再有在途请求, 再删文件才不会撞占用。
+        try { _playCacheSession?.Dispose(); } catch { /* 清理失败下次启动 Prune */ }
+        _playCacheSession = null;
         // 注意: 绝不释放 _libVLC —— 它是进程级共享实例(见 VlcCore),
         // 由 App.OnExit 统一释放。窗口级别的反复创建/销毁不会再触碰原生库生命周期。
         if (_playerRegistered)
@@ -228,21 +243,23 @@ public partial class PlayerWindow : FluentWindow
         Svc.Session.Changed -= InvalidateFavFolderCache;
         Svc.Settings.DanmakuSettingsChanged -= OnDanmakuSettingsChanged;
         Helpers.UiFont.Changed -= OnUiFontChanged;
+        Svc.Settings.TextScaleChanged -= OnTextScaleChanged;
+        // 软件缩放: 信息栏列宽/窗口下限的重算订阅(issue #161)。不退订会让关闭过的窗口无法 GC。
+        Svc.Settings.LayoutChanged -= OnLayoutChangedForInfoPanel;
         // 弹层开关的 IsOpen 订阅挂在进程级静态描述符上, 必须摘掉, 否则窗口无法 GC
         // (见 PlayerWindow.Controls.cs 的 _popupToggleHooks 说明)
         UnhookPopupToggles();
-        // 跳过赞助片段: 退订 + 掐掉还没回来的查询
-        Svc.Settings.SponsorBlockChanged -= OnSponsorSettingsChanged;
         Svc.Settings.RelatedVideosChanged -= OnRelatedVideosSettingChanged;
         // 自动连播: 退订 + 收掉倒计时(表已由 StopAllTimers 停过, 这里清状态)
         Svc.Settings.AutoPlayNextChanged -= OnAutoPlayNextSettingChanged;
+        // 详情栏展开把手: 退订(纯显隐同步, 没有在途任务要收)
+        Svc.Settings.InfoExpandGripChanged -= OnInfoExpandGripSettingChanged;
         CancelAutoPlayCountdown();
         // 字幕: 退订 + 掐掉还没回来的请求(在飞的下载不能留着写已关闭窗口的状态)
         Svc.Settings.SubtitleSettingsChanged -= OnSubtitleSettingsChanged;
         CancelSubtitleFetch();
         _subtitleTracks.Clear();
         _subtitleCues.Clear();
-        CancelSponsorFetch();
         // 主动松掉"占地大"的那几处引用, 再请求一次回收 + 把空出来的物理页交还系统。
         // 顺序不能反: 先松引用, 紧接着那次回收才有东西可收 —— 对用户就是"关掉视频内存数字马上掉"。
         ReleaseHeavyContent();
@@ -322,9 +339,6 @@ public partial class PlayerWindow : FluentWindow
         try { DanmakuCanvas?.Children.Clear(); } catch { }
         try { _danmaku.Clear(); } catch { }
         try { _danmakuRaw.Clear(); } catch { }
-        _sponsorRaw = Array.Empty<SponsorSegment>();
-        _sponsorActive = Array.Empty<SponsorSegment>();
-        _sponsorHandled.Clear();
         if (CommentList != null) CommentList.ItemsSource = null;
         // 评论集合本身也要放掉: 关闭窗口时 ItemsSource 清空了, 但集合还拎着几十个
         // CommentItem(含 RichTextBox 用的富文本/图片), 不 clear 等于没松手。
@@ -395,22 +409,68 @@ public partial class PlayerWindow : FluentWindow
         catch { return -1; }
     }
 
-    private static readonly object PlaybackLogGate = new();
-
     /// <summary>保留当前和上一份播放日志，便于按时间定位跨会话的问题。</summary>
     private static void WriteLibVLCDebug(string content)
     {
         try
         {
-            lock (PlaybackLogGate)
+            var path = Path.Combine(AppPaths.DataDir, "vlc-debug.txt");
+
+            // ★★★ 2026-12-05 性能修复: 不再每次写都做一次"元数据探测 + 判断"。
+            //
+            //   旧写法每次调用都 `new FileInfo(path)` + `f.Exists` + `f.Length` ——
+            //   那是 **3 次文件系统 syscall**, 而它挂在 500ms 心跳与 1s 采样这些高频路径上
+            //   (见 UpdateAudioHealthDetector / UpdateVoutFreezeDetector / HealAudioIfDead)。
+            //   在机械盘或杀软实时扫描下, 这几次 syscall 每次几毫秒, 累积起来就是
+            //   "播放中偶发的轻微卡顿"。
+            //
+            //   首次调用读取现有长度，之后在内存累计字节数，达到上限时轮换到上一份日志。
+            //   常态路径上只剩 1 次 open/write/close。
+            //
+            //   ★ 必须保持**同步**写: 这份日志是"崩溃前的最后证据"(见类注释),
+            //     改成后台缓冲就会在崩溃时丢掉最后那几行 —— 那正是最需要的。
+            //   ★ 多播放器窗口会共享这个文件, 所以全程加锁。
+            var entry = $"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff zzz}] {content.TrimStart('\r', '\n')}";
+            var bytes = System.Text.Encoding.UTF8.GetByteCount(entry);
+            lock (VlcDebugGate)
             {
-                var path = Path.Combine(AppPaths.DataDir, "vlc-debug.txt");
-                var f = new FileInfo(path);
-                if (f.Exists && f.Length > 1024 * 1024)
-                    File.Move(path, Path.Combine(AppPaths.DataDir, "vlc-debug.previous.txt"), overwrite: true);
-                File.AppendAllText(path, $"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff zzz}] {content.TrimStart('\r', '\n')}");
+                if (_vlcDebugBytes < 0)
+                {
+                    // 第一次: 探一次真实长度(进程内只付这一次)
+                    try
+                    {
+                        var f = new FileInfo(path);
+                        _vlcDebugBytes = f.Exists ? f.Length : 0;
+                    }
+                    catch { _vlcDebugBytes = 0; }
+                }
+
+                if (_vlcDebugBytes > 0 && _vlcDebugBytes + bytes > VlcDebugMaxBytes)
+                {
+                    try
+                    {
+                        File.Move(path, Path.Combine(AppPaths.DataDir, "vlc-debug.previous.txt"), overwrite: true);
+                        _vlcDebugBytes = 0;
+                    }
+                    catch (FileNotFoundException) { _vlcDebugBytes = 0; }
+                    catch (IOException) { /* 暂时无法轮换，仍尝试追加本条 */ }
+                }
+
+                File.AppendAllText(path, entry);
+                _vlcDebugBytes += bytes;
             }
         }
         catch { /* 静默 */ }
     }
+
+    /// <summary>写 vlc-debug.txt 的闸门: 多个播放器窗口可能同时写同一个文件。</summary>
+    private static readonly object VlcDebugGate = new();
+
+    /// <summary>
+    /// 当前 vlc-debug.txt 的字节数(**内存计数**, -1 = 还没探过真实长度)。
+    /// 见 <see cref="WriteLibVLCDebug"/> 里为什么不能每次去问文件系统。
+    /// </summary>
+    private static long _vlcDebugBytes = -1;
+
+    private const long VlcDebugMaxBytes = 1024 * 1024;
 }

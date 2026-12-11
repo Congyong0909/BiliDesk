@@ -32,7 +32,7 @@
                 <StackPanel>
                     <StackPanel.Style>
                         <Style TargetType="StackPanel">
-                            <!-- 底部留白给右下角工具列让位: 普通态 6 颗 44px 按钮(播放页 + 刷回 + 新建 + 删除 + 编辑 + 返回)≈ 324,
+                            <!-- 底部留白给右下角工具列让位: 普通态 6 颗 44px 按钮(播放页 + 播放全部 + 刷回 + 编辑 + 更多 + 返回)≈ 324,
                                  编辑态 5 颗 + 计数胶囊 ≈ 312 —— 取 324 / 320, 滚到底时最后一行卡片要整行露出来。 -->
                             <Setter Property="Margin" Value="36,20,36,324" />
                             <Style.Triggers>
@@ -55,7 +55,7 @@
                                        Foreground="{DynamicResource AccentTextBrush}" />
                             <TextBlock Text="收藏" Style="{StaticResource PageTitleStyle}" Margin="10,0,0,0" />
                             <TextBlock Text="{Binding CountText}" VerticalAlignment="Bottom" Margin="6,0,0,6"
-                                       Foreground="{DynamicResource TextTertiaryBrush}" FontSize="14" />
+                                       Foreground="{DynamicResource TextTertiaryBrush}" FontSize="{DynamicResource Fs140}" />
                         </StackPanel>
 
                         <!-- [ 编辑模式 ] 标题 + 当前收藏夹 + 已选计数 + 进度 -->
@@ -64,12 +64,12 @@
                             <TextBlock Text="编辑收藏" Style="{StaticResource PageTitleStyle}" />
                             <TextBlock Text="{Binding CurrentFolderTitle, StringFormat=· {0}}"
                                        VerticalAlignment="Bottom" Margin="10,0,0,6"
-                                       Foreground="{DynamicResource TextSecondaryBrush}" FontSize="13"
+                                       Foreground="{DynamicResource TextSecondaryBrush}" FontSize="{DynamicResource Fs130}"
                                        TextTrimming="CharacterEllipsis" MaxWidth="240" />
                             <TextBlock Text="{Binding SelectedText}" VerticalAlignment="Bottom" Margin="10,0,0,6"
-                                       Foreground="{DynamicResource TextSecondaryBrush}" FontSize="13" />
+                                       Foreground="{DynamicResource TextSecondaryBrush}" FontSize="{DynamicResource Fs130}" />
                             <TextBlock Text="{Binding BusyText}" VerticalAlignment="Bottom" Margin="10,0,0,6"
-                                       FontSize="12" Foreground="{DynamicResource DangerTextBrush}"
+                                       FontSize="{DynamicResource Fs120}" Foreground="{DynamicResource DangerTextBrush}"
                                        Visibility="{Binding BusyText, Converter={StaticResource StrToVis}}" />
                         </StackPanel>
 
@@ -89,7 +89,7 @@
 
                     <!-- ============ 卡片墙 ============ -->
                     <StackPanel Visibility="{Binding Error, Converter={StaticResource InvStrToVis}}">
-                        <ItemsControl ItemsSource="{Binding Items}">
+                        <ItemsControl x:Name="CardList">
                             <ItemsControl.ItemsPanel>
                                 <ItemsPanelTemplate>
                                     <helpers:CardWallPanel helpers:CardWall.Enable="True" />
@@ -117,11 +117,11 @@
                         <!-- 搜索零命中(2026-11-20): 轻提示, 不占整页错误面板的位置 -->
                         <StackPanel HorizontalAlignment="Center" Margin="0,44,0,24"
                                     Visibility="{Binding ShowNoMatch, Converter={StaticResource BoolToVis}}">
-                            <TextBlock Text="{Binding NoMatchText}" FontSize="13"
-                                       HorizontalAlignment="Center" TextWrapping="Wrap" MaxWidth="420"
+                            <TextBlock Text="{Binding NoMatchText}" FontSize="{DynamicResource Fs130}"
+                                       HorizontalAlignment="Center" TextWrapping="Wrap" LineHeight="{DynamicResource Lh200}" MaxWidth="420"
                                        TextAlignment="Center"
                                        Foreground="{DynamicResource TextSecondaryBrush}" />
-                            <TextBlock Text="可以换个关键词，或清除搜索查看整个收藏夹" FontSize="12"
+                            <TextBlock Text="可以换个关键词，或清除搜索查看整个收藏夹" FontSize="{DynamicResource Fs120}"
                                        Margin="0,8,0,0" HorizontalAlignment="Center"
                                        Foreground="{DynamicResource TextTertiaryBrush}" />
                         </StackPanel>
@@ -151,15 +151,17 @@
                     <Grid x:Name="StickyFolderBar" Grid.Column="0"
                           VerticalAlignment="Top" HorizontalAlignment="Left">
 
-                    <!-- ★ 底色用 FrostedPanelBrush(磨砂浮层): 胶囊吸顶后压在卡片封面上,
-                         亚克力下半透明但把封面压住保证标签可读(太透糊字 / 全不透明死白都不行, 见 ThemeService)。 -->
+                    <!-- 投影底层(2026-12-04): 空 Border 承载磨砂底 + 投影, 下面的内容层透明 ⇒
+                         投影不会把夹子文字栅格化; 填充只在这一层, 亚克力半透明度不叠实。 -->
+                    <Border Style="{StaticResource CapsuleShadowLayerStyle}" />
+
+                    <!-- ★ 底色用 FrostedPanelBrush(磨砂浮层): 底色现在由上面的投影底层画, 本层透明。
+                         胶囊吸顶后压在卡片封面上, 亚克力下半透明但把封面压住保证标签可读
+                         (太透糊字 / 全不透明死白都不行, 见 ThemeService)。 -->
                     <Border HorizontalAlignment="Left"
-                            Background="{DynamicResource FrostedPanelBrush}"
-                            BorderBrush="{DynamicResource CardBorderBrush}" BorderThickness="1"
+                            Background="Transparent"
+                            BorderBrush="{DynamicResource TabCapsuleBorderBrush}" BorderThickness="1"
                             CornerRadius="22" Padding="5">
-                        <Border.Effect>
-                            <DropShadowEffect BlurRadius="14" ShadowDepth="1" Opacity="0.08" />
-                        </Border.Effect>
                         <StackPanel Orientation="Horizontal">
                             <!-- 主条: 只放 VisibleFolders(划分在代码后置完成) -->
                             <ItemsControl x:Name="FolderChips" ItemsSource="{Binding VisibleFolders, RelativeSource={RelativeSource AncestorType=UserControl}}">
@@ -265,7 +267,7 @@
         <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Panel.ZIndex="10"
                     Visibility="{Binding ShowLoadingOverlay, Converter={StaticResource BoolToVis}}">
             <controls:LoadingRing Width="30" Height="30" HorizontalAlignment="Center" />
-            <TextBlock Text="正在同步云端收藏夹…" Style="{StaticResource MetaTextStyle}"
+            <TextBlock Text="{Binding LoadingOverlayText}" Style="{StaticResource MetaTextStyle}"
                        Margin="0,12,0,0" HorizontalAlignment="Center" />
         </StackPanel>
 
@@ -276,7 +278,7 @@
                        FontSize="40" Foreground="{DynamicResource TextTertiaryBrush}"
                        HorizontalAlignment="Center" />
             <TextBlock Text="{Binding Error}" Foreground="{DynamicResource TextSecondaryBrush}"
-                       FontSize="13" HorizontalAlignment="Center" TextWrapping="Wrap"
+                       FontSize="{DynamicResource Fs130}" HorizontalAlignment="Center" TextWrapping="Wrap" LineHeight="{DynamicResource Lh200}"
                        TextAlignment="Center" Margin="0,14,0,0" />
             <Button Content="重试" Style="{StaticResource AccentButtonStyle}"
                     HorizontalAlignment="Center" Margin="0,16,0,0" Padding="24,7"
@@ -315,43 +317,29 @@
                     CornerRadius="10" Padding="10,5"
                     Visibility="{Binding IsEditMode, Converter={StaticResource BoolToVis}}">
                 <StackPanel>
-                    <TextBlock Text="{Binding SelectedText}" FontSize="12" HorizontalAlignment="Right"
+                    <TextBlock Text="{Binding SelectedText}" FontSize="{DynamicResource Fs120}" HorizontalAlignment="Right"
                                Foreground="{DynamicResource TextSecondaryBrush}" />
-                    <TextBlock Text="{Binding BusyText}" FontSize="11" HorizontalAlignment="Right"
+                    <TextBlock Text="{Binding BusyText}" FontSize="{DynamicResource Fs110}" HorizontalAlignment="Right"
                                Margin="0,2,0,0" Foreground="{DynamicResource DangerTextBrush}"
                                TextTrimming="CharacterEllipsis" MaxWidth="180"
                                Visibility="{Binding BusyText, Converter={StaticResource StrToVis}}" />
                 </StackPanel>
             </Border>
 
-            <!-- [ 普通模式 ] 回到顶部/刷新 / 编辑 / 返回「我的」 -->
+            <!-- [ 普通模式 ] 播放全部 / 回到顶部刷新 / 编辑 / 更多 / 返回「我的」 -->
             <StackPanel Visibility="{Binding IsEditMode, Converter={StaticResource InvBoolToVis}}">
+                <!-- 播放全部(2026-12-06): 拉取整个当前收藏夹并连续播放 -->
+                <Button Style="{StaticResource FloatingIconButtonStyle}" Margin="0,0,0,6"
+                        Command="{Binding PlayAllCommand}" ToolTip="播放全部"
+                        AutomationProperties.Name="播放全部">
+                    <Path Data="{StaticResource PlayAllIconGeometry}"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          StrokeThickness="1.6" StrokeLineJoin="Round"
+                          StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                          Width="18" Height="18" Stretch="Uniform" />
+                </Button>
                 <!-- 顶部 = 刷新 / 下滑 = 回到顶部(见 OnTopRefreshClick) -->
                 <controls:TopRefreshButton x:Name="BtnTopRefresh" Click="OnTopRefreshClick" />
-                <!-- 新建收藏夹(2026-11-19): 建完自动切到新夹, 见 FavoritesViewModel.CreateFolderAsync -->
-                <Button Style="{StaticResource FloatingIconButtonStyle}" Margin="0,6,0,0"
-                        Command="{Binding CreateFolderCommand}"
-                        IsEnabled="{Binding CanCreateFolder}"
-                        ToolTip="新建收藏夹" ToolTipService.ShowOnDisabled="True">
-                    <Path Data="{StaticResource PlusIconGeometry}"
-                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
-                          StrokeThickness="1.6" StrokeLineJoin="Round"
-                          StrokeStartLineCap="Round" StrokeEndLineCap="Round"
-                          Width="18" Height="18" Stretch="Uniform" />
-                </Button>
-                <!-- 删除当前收藏夹(2026-11-19): 默认收藏夹禁用, 提示见 DeleteFolderToolTip -->
-                <Button Style="{StaticResource FloatingIconButtonStyle}" Margin="0,6,0,0"
-                        Command="{Binding DeleteFolderCommand}"
-                        IsEnabled="{Binding CanDeleteFolder}"
-                        Foreground="{DynamicResource DangerTextBrush}"
-                        ToolTip="{Binding DeleteFolderToolTip}"
-                        ToolTipService.ShowOnDisabled="True">
-                    <Path Data="{StaticResource TrashIconGeometry}"
-                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
-                          StrokeThickness="1.6" StrokeLineJoin="Round"
-                          StrokeStartLineCap="Round" StrokeEndLineCap="Round"
-                          Width="18" Height="18" Stretch="Uniform" />
-                </Button>
                 <Button Style="{StaticResource FloatingIconButtonStyle}" Margin="0,6,0,0"
                         Command="{Binding ToggleEditCommand}" ToolTip="编辑：批量移出收藏">
                     <Path Data="{StaticResource PencilIconGeometry}"
@@ -360,9 +348,37 @@
                           StrokeStartLineCap="Round" StrokeEndLineCap="Round"
                           Width="18" Height="18" Stretch="Uniform" />
                 </Button>
+                <!-- 更多(2026-12-06): 收藏夹管理(新建/删除)收进左键菜单, 工具列保持清爽。
+                     菜单 DataContext 在 OnMoreActionsClick 里显式指向 VM(ContextMenu 不继承可视树 DataContext)。 -->
+                <Button x:Name="BtnMoreActions" Style="{StaticResource FloatingIconButtonStyle}" Margin="0,6,0,0"
+                        Click="OnMoreActionsClick" ToolTip="更多" AutomationProperties.Name="更多">
+                    <TextBlock Text="&#xE712;" />
+                    <Button.ContextMenu>
+                        <ContextMenu>
+                            <MenuItem Header="新建收藏夹"
+                                      Command="{Binding CreateFolderCommand}"
+                                      IsEnabled="{Binding CanCreateFolder}">
+                                <MenuItem.Icon>
+                                    <TextBlock Text="&#xE710;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                               FontSize="13" VerticalAlignment="Center" />
+                                </MenuItem.Icon>
+                            </MenuItem>
+                            <MenuItem Header="删除当前收藏夹"
+                                      Command="{Binding DeleteFolderCommand}"
+                                      IsEnabled="{Binding CanDeleteFolder}"
+                                      Foreground="{DynamicResource DangerTextBrush}"
+                                      ToolTip="{Binding DeleteFolderToolTip}">
+                                <MenuItem.Icon>
+                                    <TextBlock Text="&#xE74D;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                               FontSize="13" VerticalAlignment="Center" />
+                                </MenuItem.Icon>
+                            </MenuItem>
+                        </ContextMenu>
+                    </Button.ContextMenu>
+                </Button>
                 <!-- 返回「我的」页: 历史/收藏/缓存的入口都在「我的」页, 统一给一条回去的路 -->
                 <Button Style="{StaticResource FloatingIconButtonStyle}" Margin="0,6,0,0"
-                        Click="OnBackToMineClick" ToolTip="返回「我的」">
+                        Click="OnBackToMineClick" ToolTip="返回上一级">
                     <Path Data="{StaticResource BackIconGeometry}"
                           Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
                           StrokeThickness="1.6" StrokeLineJoin="Round"

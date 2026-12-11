@@ -43,8 +43,16 @@ internal partial class TvWindow : Window
     {
         internal string Id => Video?.Bvid ?? User!.Mid.ToString(System.Globalization.CultureInfo.InvariantCulture);
         internal string Title => Video?.Title ?? User!.Name;
-        public string Byline => ShowDate && Video?.Pubdate > 0
-            ? $"{Video.Author} · {VideoItem.FormatPubDateShort(Video.Pubdate)}" : Video?.Author ?? "";
+        public string Byline
+        {
+            get
+            {
+                if (Video == null) return "";
+                if (!ShowDate || Video.Pubdate <= 0) return Video.Author;
+                var date = VideoItem.FormatPubDateShort(Video.Pubdate);
+                return string.IsNullOrWhiteSpace(Video.Author) ? date : $"{Video.Author} · {date}";
+            }
+        }
     }
     private sealed record Bookmark(string Id, int Index, double Offset);
 
@@ -102,6 +110,8 @@ internal partial class TvWindow : Window
     {
         if (_loading) return Task.CompletedTask;
         _creator = null;
+        _creatorHistory.Clear();
+        RenderCreatorHeader();
         _section = section;
         foreach (var (key, button) in _navigation)
             button.FontWeight = key == section ? FontWeights.Bold : FontWeights.Normal;
@@ -111,7 +121,6 @@ internal partial class TvWindow : Window
         Actions.Children.Clear();
         Actions.Visibility = Visibility.Collapsed;
         RenderCards(Enumerable.Empty<Card>());
-        SectionTitle.Visibility = Visibility.Collapsed;
         SearchPanel.Visibility = section == Section.Search ? Visibility.Visible : Visibility.Collapsed;
         return LoadAsync(async () =>
         {
@@ -135,7 +144,7 @@ internal partial class TvWindow : Window
                     await ReloadFavoritesAsync();
                     break;
                 case Section.WatchLater when Svc.Session.HasLogin:
-                    await ReloadWatchLaterAsync();
+                    await _watchLater.LoadAsync();
                     break;
                 case Section.Search:
                     await _home.EnsureHotSearchAsync();
@@ -154,19 +163,6 @@ internal partial class TvWindow : Window
     {
         await _favorites.LoadAsync();
         _favoritesLoaded = true;
-    }
-
-    private async Task ReloadWatchLaterAsync()
-    {
-        await _watchLater.LoadAsync();
-        await FinishWatchLaterPageAsync();
-    }
-
-    private async Task FinishWatchLaterPageAsync()
-    {
-        // The desktop view model publishes the page in background dispatcher batches.
-        while (_watchLater.IsFilling && !_closed)
-            await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
     }
 
     private async Task LoadAsync(Func<Task> load, Func<UIElement?>? focusAfter = null)
@@ -197,10 +193,11 @@ internal partial class TvWindow : Window
         Choices.Children.Clear();
         Actions.Children.Clear();
         Status.Text = "";
-        SectionTitle.Visibility = _creator == null ? Visibility.Collapsed : Visibility.Visible;
-        if (_creator != null) SectionTitle.Text = $"{_creator.Name}的投稿";
+        RenderCreatorHeader();
 
-        (IEnumerable<VideoItem>? videos, string error) = _section switch
+        (IEnumerable<VideoItem>? videos, string error) = _creator is { } creator
+            ? (creator.Videos, creator.Error)
+            : _section switch
         {
             Section.Recommend => (_home.RecommendItems, _home.Error),
             Section.Popular => (_home.PopularItems, _home.Error),
@@ -208,7 +205,6 @@ internal partial class TvWindow : Window
             Section.History => (_history.Entries, _history.Error),
             Section.Favorites => (_favorites.Items, _favorites.Error),
             Section.WatchLater => (Svc.Session.HasLogin ? _watchLater.Items : null, _watchLater.Error),
-            Section.Search when _creator != null => (_creatorVideos, _creatorError),
             Section.Search when _search.IsUserSearch => (null, _search.Error),
             Section.Search => (_search.Results, _search.Error),
             _ => (null, "")
@@ -219,7 +215,7 @@ internal partial class TvWindow : Window
                 .Where(video => !video.IsLive && !string.IsNullOrEmpty(video.Bvid))
                 .Select(video => new Card(video, null, ShowDate: _section == Section.Following || _creator != null)));
 
-        if (_section == Section.Settings)
+        if (_creator == null && _section == Section.Settings)
         {
             Status.Text = $"BiliDesk TV {App.TvVersion} · 上游 v{App.AppVersion}";
             if (!Svc.Session.HasLogin) AddButton(Choices, "扫码登录", LoginAsync);
@@ -228,18 +224,19 @@ internal partial class TvWindow : Window
             return;
         }
 
-        if ((_section is Section.History or Section.Favorites or Section.Following or Section.WatchLater) && !Svc.Session.HasLogin)
+        if (_creator == null && (_section is Section.History or Section.Favorites or Section.Following or Section.WatchLater) && !Svc.Session.HasLogin)
         {
             Status.Text = "扫码登录后查看此栏目。";
             AddButton(Choices, "扫码登录", LoginAsync);
             return;
         }
 
-        if (_creator != null) AddButton(Choices, "返回搜索结果", () => { CloseCreator(); return Task.CompletedTask; });
-        if (_section == Section.Following && error.StartsWith("请先登录", StringComparison.Ordinal))
+        if (_creator != null)
+            AddButton(Choices, "返回上一页", () => { CloseCreator(); return Task.CompletedTask; });
+        if (_creator == null && _section == Section.Following && error.StartsWith("请先登录", StringComparison.Ordinal))
             AddButton(Choices, "扫码登录", LoginAsync);
 
-        if (_section == Section.Favorites)
+        if (_creator == null && _section == Section.Favorites)
         {
             foreach (FavFolder folder in _favorites.Folders)
             {
@@ -256,24 +253,22 @@ internal partial class TvWindow : Window
         {
             Status.Text = showSearch && _search.IsIdle ? "选择热搜或历史词，或用键盘输入关键词。"
                 : showSearch && _search.IsUserSearch ? "没有找到 UP 主。"
-                : _section == Section.Following && _following.HasMore ? "本页暂无视频，可加载更多。" : "暂无视频。";
+                : _creator == null && _section == Section.Following && _following.HasMore ? "本页暂无视频，可加载更多。" : "暂无视频。";
         }
         if (showSearch && _search.IsIdle && !string.IsNullOrEmpty(_home.HotError))
             Status.Text = _home.HotError + "。仍可使用搜索历史或键盘输入。";
 
-        bool canLoadMore = _section switch
+        bool canLoadMore = _creator?.HasMore ?? (_section switch
         {
             Section.Recommend => !_home.RecommendExhausted && _cardButtons.Count > 0,
             Section.Popular => _home.PopularHasMore && _cardButtons.Count > 0,
             Section.Following => _following.HasMore,
             Section.History => _history.HasMore && _cardButtons.Count > 0,
             Section.WatchLater => _watchLater.HasMore,
-            Section.Search when _creator != null => _creatorHasMore,
             Section.Search => _search.HasMore,
             _ => false
-        };
-        bool retryNextPage = _section == Section.Following && _following.RetryNextPage ||
-            _creator != null && _creatorRetryNextPage;
+        });
+        bool retryNextPage = _creator?.RetryNextPage ?? (_section == Section.Following && _following.RetryNextPage);
         if (canLoadMore && !retryNextPage) AddButton(Actions, "加载更多", LoadMoreAsync);
         if (!showSearch || !_search.IsIdle || !string.IsNullOrEmpty(_home.HotError))
             AddButton(Actions, string.IsNullOrWhiteSpace(error) ? "刷新" : "重试", retryNextPage ? LoadMoreAsync : RefreshAsync);
@@ -319,6 +314,15 @@ internal partial class TvWindow : Window
         {
             Svc.Settings.SetTvDolbyVision(!Svc.Settings.TvDolbyVision);
             dolby!.Content = DolbyLabel();
+            return Task.CompletedTask;
+        });
+
+        string AutoLikeLabel() => $"观看满 2 分钟自动点赞 · {(Svc.Settings.TvAutoLike ? "开" : "关")}";
+        Button? autoLike = null;
+        autoLike = AddButton(Choices, AutoLikeLabel(), () =>
+        {
+            Svc.Settings.SetTvAutoLike(!Svc.Settings.TvAutoLike);
+            autoLike!.Content = AutoLikeLabel();
             return Task.CompletedTask;
         });
     }
@@ -387,11 +391,11 @@ internal partial class TvWindow : Window
 
     private Task RefreshAsync() => LoadAsync(_section switch
     {
+        _ when _creator != null => () => LoadCreatorAsync(reset: true),
         Section.Following => () => _following.LoadAsync(reset: true),
         Section.History => ReloadHistoryAsync,
         Section.Favorites => ReloadFavoritesAsync,
-        Section.WatchLater => ReloadWatchLaterAsync,
-        Section.Search when _creator != null => () => LoadCreatorAsync(reset: true),
+        Section.WatchLater => _watchLater.LoadAsync,
         Section.Search when _search.IsIdle => _home.EnsureHotSearchAsync,
         Section.Search => _search.SearchAsync,
         _ => _home.RefreshAsync
@@ -402,10 +406,10 @@ internal partial class TvWindow : Window
         var oldCards = _cardButtons.Select(button => ((Card)button.Content).Id).ToHashSet(StringComparer.Ordinal);
         return LoadAsync(_section switch
         {
+            _ when _creator != null => () => LoadCreatorAsync(reset: false),
             Section.Following => () => _following.LoadAsync(reset: false),
             Section.History => () => _history.LoadAsync(reset: false),
-            Section.WatchLater => () => { _watchLater.ShowNextPage(); return FinishWatchLaterPageAsync(); },
-            Section.Search when _creator != null => () => LoadCreatorAsync(reset: false),
+            Section.WatchLater => () => { _watchLater.ShowNextPage(); return Task.CompletedTask; },
             Section.Search => _search.LoadMoreAsync,
             _ => _home.LoadMoreAsync
         }, () => _cardButtons.FirstOrDefault(button => !oldCards.Contains(((Card)button.Content).Id)) ?? LastOrFirstAction());
@@ -463,17 +467,18 @@ internal partial class TvWindow : Window
     {
         if (_loading || ActivePlayer) return;
         var bookmark = new Bookmark(video.Bvid, index, ContentScroll.VerticalOffset);
-        ActivePlayer = Svc.Player.PlayTvVideo(video, this, () => RestorePlaybackFocus(bookmark));
+        ActivePlayer = Svc.Player.PlayTvVideo(video, this, creator => RestorePlaybackFocus(bookmark, creator));
         if (!ActivePlayer)
             Status.Text = "播放器启动失败。可再次选择视频重试。";
     }
 
-    private void RestorePlaybackFocus(Bookmark bookmark)
+    private void RestorePlaybackFocus(Bookmark bookmark, SearchUserItem? creator)
     {
         ActivePlayer = false;
         if (_closed || App.IsExiting) return;
         Activate();
-        RestoreBookmark(bookmark);
+        if (creator != null) _ = OpenCreatorAsync(creator, bookmark);
+        else RestoreBookmark(bookmark);
     }
 
     private void RestoreBookmark(Bookmark bookmark)

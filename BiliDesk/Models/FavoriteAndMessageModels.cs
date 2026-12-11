@@ -147,6 +147,53 @@ public class MsgSession : System.ComponentModel.INotifyPropertyChanged
     public string DisplayName => string.IsNullOrEmpty(Name) ? $"UID {TalkerId}" : Name;
 }
 
+/// <summary>
+/// 私信里的「分享卡片」数据(issue #148)。
+///
+/// ★ 转发到私信的视频/番剧/专栏/动态等, 服务端下发的不是普通文字, 而是一条
+///   **msg_type=7(分享消息)** 或 **msg_type=11(视频推送)** 的消息, content 是一段
+///   说明"分享的是什么"的 JSON(bvid/title/thumb/author/url/source…)。
+///   旧版把它当普通文字解, 只取出了 title ⇒ 界面上只剩一行标题、点了也不能跳转。
+///   这里把它解析成一个可点击的卡片(见 <see cref="Helpers.MsgShareParser"/>)。
+///
+/// ★ 解析后只读: 界面只绑定、不再改。字段刻意做成纯数据, 方便单测。
+/// </summary>
+public sealed class MsgShare
+{
+    /// <summary>原始消息类型: 7 = 分享消息 / 11 = 视频推送</summary>
+    public int MsgType { get; set; }
+
+    /// <summary>msg_type=7 的 source 枚举(5=视频 6=专栏 7/16/17=番剧 8=音乐 …); 11 推送为 0</summary>
+    public int Source { get; set; }
+
+    public string Title { get; set; } = "";
+    public string Author { get; set; } = "";
+    public string CoverUrl { get; set; } = "";
+    /// <summary>视频 BV 号(能直接进内置播放器的那一类才有)</summary>
+    public string Bvid { get; set; } = "";
+    /// <summary>分享内容的跳转地址(视频常为空, 靠 bvid; 番剧/专栏等靠它)</summary>
+    public string Url { get; set; } = "";
+    public string Desc { get; set; } = "";
+
+    /// <summary>是不是可以进内置播放器的视频分享</summary>
+    public bool IsVideo { get; set; }
+
+    /// <summary>类型文字: "视频" / "番剧" / "专栏" / "动态" / "直播" / "音乐" / "图文" / "分享"</summary>
+    public string KindText { get; set; } = "";
+
+    public bool HasCover => CoverUrl.Length > 0;
+
+    /// <summary>会话列表里的一行摘要: "[视频] 标题"(标题空时退回 "[分享]")</summary>
+    public string PreviewText
+    {
+        get
+        {
+            var title = Title.Length > 0 ? Title : "分享";
+            return KindText.Length > 0 ? $"[{KindText}] {title}" : title;
+        }
+    }
+}
+
 /// <summary>一条私信</summary>
 public class MsgItem : System.ComponentModel.INotifyPropertyChanged
 {
@@ -161,8 +208,18 @@ public class MsgItem : System.ComponentModel.INotifyPropertyChanged
     public string ImageUrl { get; set; } = "";
     public string TimeText { get; set; } = "";
 
-    /// <summary>消息类型(msg_type)。1=文字 2=图片 6=自定义表情 18=系统提示 …</summary>
+    /// <summary>消息类型(msg_type)。1=文字 2=图片 6=自定义表情 7=分享 11=视频推送 18=系统提示 …</summary>
     public int MsgType { get; set; } = 1;
+
+    /// <summary>
+    /// 分享卡片数据(msg_type=7 分享 / 11 视频推送)。普通消息为 null。
+    /// ★ 非 null 时界面渲染成可点击的视频/内容卡片; <see cref="Text"/> 保持空串,
+    ///   所以既有的文字气泡判断(IsBubbleText 要求 Text.Length&gt;0)会自动不画气泡。
+    /// </summary>
+    public MsgShare? Share { get; set; }
+
+    /// <summary>是否为分享卡片消息</summary>
+    public bool IsShare => Share != null;
 
     /// <summary>秒级时间戳(排序/分组用; 0 = 接口没给)</summary>
     public long Timestamp { get; set; }
@@ -178,8 +235,26 @@ public class MsgItem : System.ComponentModel.INotifyPropertyChanged
     /// 正文里出现的表情: 短代码 → 表情。
     /// 私信的表情表来自 fetch_session_msgs 的 data.e_infos(整段会话一次性给出),
     /// 解析时把**这条消息真的用到**的那些挑出来挂在消息上, 渲染时就不用再查全局表。
+    ///
+    /// ★★ 这是个**可变字典**, 而且是 get-only 属性 —— 往里加东西**不会**让 WPF 重新求值绑定
+    ///   (绑定读到的一直是同一个实例, 依赖属性也不会因为"内容变了"而触发变更回调)。
+    ///   所以补表情之后必须显式调 <see cref="RaiseEmotesChanged"/>, 否则界面不会重建
+    ///   (表现是"数据里明明有图, 气泡里还是短代码")。见 MessageText 里对 DataContext 的监听。
     /// </summary>
     public Dictionary<string, MsgEmote> Emotes { get; } = new();
+
+    /// <summary>
+    /// 通知界面"表情表内容变了, 请重建排版"。
+    ///
+    /// ★★★ 为什么需要它(2026-11-28 修"切页面回来表情变文字"的最后一公里):
+    ///   本地表情面板是**懒加载**的 —— 私信历史先回来、面板后到。面板到位后
+    ///   <see cref="ViewModels.MessagesViewModel"/> 会把缺的表情补进这个字典,
+    ///   但字典是同一个实例, 绑定层看不出任何变化 ⇒ 气泡不会重排。
+    ///   这里补一次 PropertyChanged, MessageText 收到后自己 Rebuild。
+    /// </summary>
+    public void RaiseEmotesChanged()
+        => PropertyChanged?.Invoke(this,
+            new System.ComponentModel.PropertyChangedEventArgs(nameof(Emotes)));
 
     private bool _showHeader = true;
 

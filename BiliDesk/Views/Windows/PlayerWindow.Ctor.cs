@@ -31,7 +31,19 @@ public partial class PlayerWindow : FluentWindow
     public PlayerWindow() : this("") { }
     public PlayerWindow(string bvid)
     {
+        // ★ 诊断标记(2026-12-05): 建一个播放器窗口要解析 393KB 的 XAML + 初始化原生库,
+        //   是已知最慢的 UI 路径之一。冻结看门狗靠这个标记判断"卡在哪"
+        //   (见 DiagnosticsState.BeginUiOperation)。
+        //   ★ 必须包住整个构造 —— 只在某一段打标记会漏掉真正慢的那一段。
+        using var _ctorScope = DiagnosticsState.BeginUiOperation("打开播放器窗口");
+
         InitializeComponent();
+        // ★ 软件缩放(issue #161): 信息栏列宽与窗口下限都要先按当前倍率落一次,
+        //   而且必须在 ApplyRememberedPlayerWindowPlacement **之前** —— 否则 150% 缩放下
+        //   XAML 的 MinWidth=840 会先把记忆尺寸夹在 840, 面板 600 + 视频 320 放不下,
+        //   面板右侧会被窗口边缘切掉。OnLoaded 里的 ApplyInfoPanelState 会再同步一次。
+        RightColumn.Width = new GridLength(InfoPanelColumnWidth);
+        MinWidth = NormalWindowMinWidth;
         // 窗口大小/位置记忆(2026-11-03 新增大小, 2026-11-07 增加位置): 必须在 Show() 之前套用,
         // 否则会先按 XAML 的 1280×760 闪一下再跳成记忆尺寸。SizeChanged/LocationChanged 用来
         // 持续记录"最后一次常规状态"的几何(全屏/最大化/铺满期间不记), 关闭时统一落盘
@@ -54,6 +66,10 @@ public partial class PlayerWindow : FluentWindow
         if (CommentEmoteWall != null) CommentEmoteWall.EmotePicked += OnCommentEmotePicked;
         // 收藏夹列表是账号维度的: 换账号后同一 aid 的缓存也不能复用(见 InvalidateFavFolderCache)
         Svc.Session.Changed += InvalidateFavFolderCache;
+        // ★ 软件缩放(issue #161)的订阅放在 OnLoaded(而不是这里): 基类 FluentWindow 是在
+        //   SourceInitialized 里订阅同一事件的, 这里订阅会**先于**基类执行 —— 那时新的
+        //   LayoutTransform 还没落到 InfoPanel 上, 列宽会按"新倍率 + 旧变换"先排一次。
+        //   放到 Loaded(晚于基类的 Loaded 注册)才能保证"先放内容、再给地方"。
 
         // 这里**不再**关掉这个窗口的 DWM 过渡动画。
         // ★★★ 2026-10-02 按用户要求"全屏动画改用 Windows 系统自带的": 以前为了让"秒切"干净,
@@ -142,6 +158,10 @@ public partial class PlayerWindow : FluentWindow
         // 界面字体(2026-11-14): 弹幕层在独立浮层可视树里, 不跟窗口字体继承走,
         // 换字体时要显式走一遍外观重算(见 OnUiFontChanged)。窗口本体由 FluentWindow 基类负责。
         Helpers.UiFont.Changed += OnUiFontChanged;
+        // 字号/行距(2026-12-05): 窗口本体的 DynamicResource 会自动刷新, 但倍速 HUD 是
+        // **代码算出来的数值**(见 ApplySpeedOsdRow —— 那里每次切档都整份覆盖 FontSize,
+        // 用资源引用会被局部值永久压掉), 所以倍率变了要主动重刷一次。
+        Svc.Settings.TextScaleChanged += OnTextScaleChanged;
         // 外观三项(不透明度/字号/速度)在此**首次**从设置里读出来。
         // 构造函数里字段还是编译期默认值(80% / 100% / 适中), 不走这一步的话,
         // 那些把旧值存进配置的用户(比如不透明度存的是 40%)开播放器会先按默认值起播,
@@ -157,20 +177,17 @@ public partial class PlayerWindow : FluentWindow
         // (Loaded 时 ActualWidth 可能仍是 0)。SizeChanged 才是可靠信号。
         DescText.SizeChanged += (_, _) => UpdateDescFold();
 
-        // 跳过赞助片段: 开关/类别一变就重算(关掉要立刻停, 改类别要立刻生效)
-        Svc.Settings.SponsorBlockChanged += OnSponsorSettingsChanged;
         // 字幕设置(2026-11-15): 字号/开关在设置页改了要立刻反映到播放中的窗口
         Svc.Settings.SubtitleSettingsChanged += OnSubtitleSettingsChanged;
-        // 进度条色块是按像素摆的, 控件一改宽度就得重画(窗口缩放、切全屏、控制栏重排都会触发)。
-        // 重画成本只有几个 Rectangle, 不必做节流。
-        SponsorMarks.SizeChanged += (_, _) => RenderSponsorMarks();
-        // 章节刻度与色块同理: 按像素摆的, 宽度一变(缩放/全屏/铺满/控制栏重排)就得重画。
+        // 章节刻度是按像素摆的, 控件一改宽度就得重画(窗口缩放、切全屏、控制栏重排都会触发)。
         // 一章一个 Rectangle, 成本可忽略, 不做节流。
         ChapterMarks.SizeChanged += (_, _) => RenderChapterMarks();
         // 显示相关视频: 开关一变, 已打开的信息栏立即隐藏/重新加载(2026-11-14)
         Svc.Settings.RelatedVideosChanged += OnRelatedVideosSettingChanged;
         // 自动连播(2026-11-19): 开关一变, 已打开的播放器立刻收掉/补上连播队列
         Svc.Settings.AutoPlayNextChanged += OnAutoPlayNextSettingChanged;
+        // 详情栏展开把手(2026-11-28): 开关一变, 已打开的播放器立刻显示/隐藏那条把手
+        Svc.Settings.InfoExpandGripChanged += OnInfoExpandGripSettingChanged;
         if (DanmakuAreaSlider != null) DanmakuAreaSlider.Value = Svc.Settings.DanmakuAreaPercent;
         // ★ 到这里四个滑杆都已经同步成"用户的真实设置", 才打开回灌闸门。
         //   在这之前的所有 ValueChanged 都只刷文字、不落库 —— 否则 XAML 里的初始
@@ -252,6 +269,14 @@ public partial class PlayerWindow : FluentWindow
             // 放在函数最前: 后面 _resumeAfterSwitchMs 的 MarkSeekIssued 可能立刻进入 seek 静音,
             // 顺序反了会把静音状态顶掉(声音先于画面出来)。
             try { _mp.Volume = _volumeCache; } catch { }
+            // ★★★ 2026-12-03(修"debug 版 BiliDesk 每次都被系统静音"): LibVLC 的 Mute 是
+            //   共享实例级状态, 卡片视频预览曾用 `Mute = true` 把主播放器一起静音, 而且 Windows
+            //   还会记住应用级静音。这里在 aout 已就绪(Playing)时显式解除 —— 探针实测此时可生效;
+            //   aout 未就绪时置 false 才会"改不动"(见 Lifetime.cs 的旧结论)。用户真要静音走 Volume=0。
+            try { _mp.Mute = false; } catch { }
+            // ★ 2026-12-05(issue #150): Playing 时 aout 已就绪, 明确告知音频掉线看门狗"本片有音频"。
+            //   兜住"音频只响了不到一个 1s 采样周期就掉了"的极端时序(否则可能一次都没采样到 Volume>=0)。
+            _audioOutagePolicy.NoteAoutReady();
             LogAudioStateOnce();
             // ★★★ 2026-11-19(issue #88 / #93): 续播位置先按**真实流长**校验/夹取, 再决定要不要 seek。
             //   旧代码直接 `_mp.Time = resume`: 目标落在片尾/超过流长时会立刻触发假 EOF,
@@ -259,8 +284,10 @@ public partial class PlayerWindow : FluentWindow
             var resumeTarget = _resumeAfterSwitchMs;
             var resumeByStartTime = _resumeByStartTime;
             var restoreTvQualityPosition = _restoreTvQualityPosition;
+            var resumeIsSeekTarget = _resumeIsSeekTarget;
             _resumeAfterSwitchMs = 0;
             _resumeByStartTime = false;
+            _resumeIsSeekTarget = false;
             _restoreTvQualityPosition = false;
             var effectiveLength = 0L;
             try { effectiveLength = _mp.Length; } catch { /* 原生对象可能已失效 */ }
@@ -280,8 +307,21 @@ public partial class PlayerWindow : FluentWindow
                 WriteLibVLCDebug($"[Resume] 时长未知, 跳过续播 pos={resumeTarget}ms\n");
                 resumeTarget = 0;
             }
-            // 电视画质切换恢复同一次播放的位置，包括片头不足 5 秒的进度。
-            else if (resumeTarget > 0 && !restoreTvQualityPosition && !restoringSeek &&
+            else if (resumeTarget > 0 && resumeIsSeekTarget &&
+                     resumeTarget > Math.Max(0, effectiveLength - ResumePolicy.TailGuardMs))
+            {
+                // ★★★ 2026-11-29: **用户明确的跳转目标**落在片尾静默区(或超过 98%) ——
+                //   绝不能像"续播"那样改成从头播(那正是"拖到后面又回到初始位置")。
+                //   只夹到离结尾 500ms 的安全上界(与 SeekTo 的上界一致), 让用户看到他要去的位置。
+                var seekUpper = Math.Max(0, effectiveLength - 500);
+                var clampedSeek = Math.Min(resumeTarget, seekUpper);
+                WriteLibVLCDebug(
+                    $"[Seek] 跳转目标在片尾附近 {resumeTarget}→{clampedSeek}ms " +
+                    $"length={effectiveLength}ms → 只夹取, 不从头播\n");
+                resumeTarget = clampedSeek;
+            }
+            // 电视画质切换时也保留不足 5 秒的同片进度。
+            else if (resumeTarget > 0 && !resumeIsSeekTarget && !restoreTvQualityPosition && !restoringSeek &&
                      !ResumePolicy.IsResumable(resumeTarget, effectiveLength))
             {
                 // 已经到片尾/越界: 当作看完, 从头播。绝不 seek 进尾部 —— 那正是假 EOF 的来源。
@@ -330,6 +370,9 @@ public partial class PlayerWindow : FluentWindow
             //   立起来的话, 起播后头几百毫秒收到的弹幕只进右侧列表、不上屏 ——
             //   用户看到的就是"进直播间要等一会才出现弹幕"。
             if (_isLive) StartLiveDanmakuClock();
+            // 直播断流自动重连(issue #146): 起播成功就是一次"真的播起来了" ——
+            // 若距上一次起播已稳定超过阈值, 清空重连预算(防连上就断的死循环)。
+            if (_isLive) NoteLivePlaying();
             StartControlsHideCountdown();   // 播放中才开始倒计时自动隐藏
             // 聆听态: 起播后把文案里的秒数对齐到真实位置(切流前后 _mp.Time 会有几十毫秒偏差),
             // 并确保声波律动已经在跑(切清晰度/换片都会重建 Media, 但定时器是窗口级的, 不会断)。
@@ -370,7 +413,9 @@ public partial class PlayerWindow : FluentWindow
             //     不在一条路上。
             try { SetDanmakuClockRunning(_mp.IsPlaying); } catch { /* 原生对象可能已失效 */ }
             UpdatePlayButton();
-            ShowControls();   // 暂停时控制栏常显(没有"遮挡内容"的问题, 且用户多半要操作)
+            // ★ 播完页可见时不唤出控制栏: EndReached 之后也会走 Paused, 控制栏一旦弹出来
+            //   就会一直压在结束页底部(ShouldHideControls 在"没在播放"时恒为 false)。
+            if (!_endPageVisible) ShowControls();   // 暂停时控制栏常显(没有"遮挡内容"的问题, 且用户多半要操作)
         }));
         // 旧 input 的错误同样可能在换片后才派发到 UI, 不能让它给新片弹失败遮罩。
         _mp.EncounteredError += (_, _) => Dispatcher.BeginInvoke(new Action<int>(epoch =>
@@ -386,6 +431,9 @@ public partial class PlayerWindow : FluentWindow
             // 诊断: 把出错时正在播的 URL 也写进 debug 文件
             WriteLibVLCDebug(
                 $"\n[EncounteredError] bvid={_currentBvid} cid={_currentCid} lastUrl={_lastPlayUrl}\n");
+            // ★ 诊断: 播放出错也记进事件流水 —— 冻结现场里"刚才出过什么错"很关键
+            //   (原生崩溃前的最后一个错误常常就是元凶)。
+            DiagnosticsState.Note($"播放出错 bvid={_currentBvid}");
             // ★ 2026-11-14(issue #81): 地址过期导致的重连 403 —— 手里有新地址就先自救一次,
             //   救不了(或与过期无关)再弹失败遮罩, 不打断几个小时的连续播放。
             if (TryAutoRecoverFromError()) return;
@@ -439,10 +487,7 @@ public partial class PlayerWindow : FluentWindow
         _progressTimer.Tick += (_, _) =>
         {
             UpdateProgressUi();
-            // 跳过判定挂在同一个心跳上, 不另开定时器: 100ms/500ms 两种间隔它都会跟着走。
-            // 必须在 UpdateProgressUi 之后 —— 后者在"跳转等待期"会提前 return, 而这里的
-            // 判据(_pendingSeekMs)本来就要求"上一次跳转已经确认", 顺序正好对得上。
-            MaybeSkipSponsorSegment();
+            MaybeAutoLikeTvVideo();
             // 当前章节(胶囊文案)也挂在同一条心跳上(2026-11-21): 章节是"跟着播放位置走"的
             // 纯显示, 独立定时器没有任何收益, 反而多一个要清理的计时器。
             UpdateChapterUi();

@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -14,6 +15,7 @@ using BiliDesk.Models;
 using BiliDesk.Services;
 using BiliDesk.ViewModels;
 using BiliDesk.Views;
+using BiliDesk.Views.Controls;
 using BiliDesk.Views.Pages;
 using BiliDesk.Views.TV;
 
@@ -98,7 +100,7 @@ public partial class MainWindow : FluentWindow
 
         _vm.PageChanged += OnPageChanged;
         Svc.Toast.Shown += ShowToast;
-        // 鼠标侧键(拇指键) = 返回。挂在窗口的隧道路由上, 不会被页面里的控件吃掉。
+        // 鼠标侧键(拇指键) = 页面「返回 / 前进」。挂在窗口的隧道路由上, 不会被页面里的控件吃掉。
         PreviewMouseDown += OnPreviewMouseDown;
 
         // 分区面板: 3 列数据, 每列 10 个分区(来源与生成说明见 PartitionCatalog)
@@ -129,8 +131,10 @@ public partial class MainWindow : FluentWindow
         PreviewKeyDown += OnUserActivity;
         // F5 = 刷新当前页面(2026-11-12 用户要求"所有的刷新绑定到 F5")
         PreviewKeyDown += OnRefreshKey;
-        // Esc 关闭动态详情 / 评论输入面板
+        // Esc 关闭动态详情 / 评论输入面板(更靠内, 走隧道先处理)
         PreviewKeyDown += OnDynamicDetailKeyDown;
+        // Esc = 返回上一级(2026-11-28)。必须用冒泡: 搜索框自己要处理 Esc, 见 OnBackKeyDown。
+        KeyDown += OnBackKeyDown;
         Loaded += (_, _) => StartForegroundIdleTimer();
         Closed += (_, _) => _foregroundIdleTimer?.Stop();
     }
@@ -156,10 +160,21 @@ public partial class MainWindow : FluentWindow
     /// "滚回顶部、短内容补页"等视图动作, 必须复用它们原来那条路径;
     /// 只绑了命令的页面(历史/收藏/稍后再看/缓存/消息/UP 主页)退化为执行刷新命令。
     /// 内嵌页(UP 主主页等)盖在 PageLayer 上时, 先刷它。
+    ///
+    /// ★ 2026-11-28: 快捷键可配置后, 这里不再写死 Key.F5, 而是查 ShortcutService 的映射。
     /// </summary>
     private void OnRefreshKey(object sender, KeyEventArgs e)
     {
-        if (e.Key != Key.F5) return;
+        // 设置页正在录制新快捷键时, 不能把这次按键当成"刷新"用掉 ——
+        // 用户完全可能把某个播放器动作改成 F5(主窗口的处理器比捕获框先收到隧道事件)。
+        if (ShortcutBox.IsAnyCapturing) return;
+
+        if (Svc.Shortcuts.Match(e) != ShortcutAction.Refresh) return;
+
+        // 用户把刷新改成字母键后, 输入框里的正常打字不能被抢走。
+        // 默认的 F5 是功能键, 保持"任何焦点下都能刷新"的原有手感。
+        if (ShortcutService.RealKey(e) != Key.F5 && IsEditingText()) return;
+
         e.Handled = true;
 
         if (EmbeddedHost.Visibility == Visibility.Visible)
@@ -180,6 +195,10 @@ public partial class MainWindow : FluentWindow
         }
         TryRefreshByCommand(_currentPage);
     }
+
+    /// <summary>焦点是否在可编辑文本里(把刷新改成字母键后, 不能抢走正常打字)</summary>
+    private static bool IsEditingText()
+        => Keyboard.FocusedElement is TextBoxBase or PasswordBox;
 
     /// <summary>页面没有实现 <see cref="IRefreshable"/> 时: 直接执行 ViewModel 上的刷新命令。</summary>
     private static void TryRefreshByCommand(FrameworkElement? page)
@@ -206,8 +225,18 @@ public partial class MainWindow : FluentWindow
             // 后台/最小化由 Deactivated 那条路负责, 这里只处理"窗口在前台但没人动"
             if (!IsActive || !IsVisible || WindowState != WindowState.Normal) return;
             if (Environment.TickCount64 - _lastInputTick < ForegroundIdleMs) return;
-            if (VlcCore.HasLivePlayers) return;
-            MemoryTrim.RequestIdleRelease();
+            // 正在看视频: 不做阻塞式 GC/交还工作集(会打断播放/渲染), 但也不能"完全不回收" ——
+            // 连续看几小时内存只涨不落。播放期改走温和路径(后台并发回收, 不阻塞 UI),
+            // 闸门见 MemoryTrimPolicy(2026-12-05)。
+            if (VlcCore.HasLivePlayers)
+            {
+                MemoryTrim.RequestPlaybackTrim();
+                return;
+            }
+            // ★ 2026-12-05: 这条路径跑在"窗口**还可见**、只是没人操作"的时刻 ——
+            //   传 IsVisible 让 MemoryTrim 改走温和路径, 不在用户眼前做阻塞式 GC + 交还工作集
+            //   (见 MemoryTrim.RequestIdleRelease 的 windowVisible 说明)。
+            MemoryTrim.RequestIdleRelease(windowVisible: IsVisible);
         };
         _foregroundIdleTimer.Start();
     }
@@ -241,8 +270,16 @@ public partial class MainWindow : FluentWindow
             // 最小化窗口的 IsVisible 是 false, 不能把它当成"隐藏到托盘"跳过。
             if (!IsVisible && WindowState != WindowState.Minimized) return;
             // 正在看视频时不要做阻塞式 GC/交还工作集 —— 会打断播放/渲染。
-            if (VlcCore.HasLivePlayers) return;
-            MemoryTrim.RequestIdleRelease();
+            // ★ 2026-12-05: 但不能"完全不回收"(长时播放内存只涨不落) ⇒ 改走温和的播放期路径。
+            if (VlcCore.HasLivePlayers)
+            {
+                MemoryTrim.RequestPlaybackTrim();
+                return;
+            }
+            // ★ 2026-12-05: 失焦但窗口仍**在屏幕上**(用户只是切到别的窗口并排看)时,
+            //   阻塞式回收仍然可能被看到 —— 交给 MemoryTrim 按可见性分流。
+            //   真正的"完全看不见"(最小化 / 收进托盘)才走完整的阻塞式释放。
+            MemoryTrim.RequestIdleRelease(windowVisible: IsVisible);
         };
         return t;
     }
@@ -273,7 +310,11 @@ public partial class MainWindow : FluentWindow
             // 分区页(也不在导航栏上): 入口是左上角 logo 的分区面板
             PageKey.Region => new RegionPage { DataContext = new RegionViewModel() },
             // 稍后再看(也不在导航栏上): 入口是「我的」页的快捷入口
-            _ => new WatchLaterPage { DataContext = new WatchLaterViewModel() }
+            PageKey.WatchLater => new WatchLaterPage { DataContext = new WatchLaterViewModel() },
+            // 我的订阅(也不在导航栏上): 入口是「我的」页的「我的订阅」/「查看更多」
+            PageKey.Subscription => new SubscriptionPage { DataContext = new SubscriptionViewModel() },
+            // 新增 PageKey 必须在这里显式接上; 别用兜底静默落到某一页
+            _ => throw new ArgumentOutOfRangeException(nameof(key), key, "未知页面")
         };
 
         _pages[key] = page;
@@ -281,28 +322,118 @@ public partial class MainWindow : FluentWindow
     }
 
     /// <summary>
-    /// 鼠标侧键(XButton1/XButton2) = 返回上一层。
+    /// 鼠标侧键 = 页面「返回 / 前进」(2026-11-29 用户要求: 侧键包含前进 + 返回页面)。
     ///
-    /// 主窗口的"上一层"是**内嵌页**(UP 主主页那种盖在内容区上的页面, 可能已经叠了多层历史)。
-    /// 没有内嵌页时什么都不做 —— 不擅自把用户弹回首页: 在设置页/历史页按一下侧键
-    /// 就被踢走, 那是"误触"而不是"返回"。
+    /// 按键映射(用户确认的标准映射):
+    ///   · 后侧键 XButton1 = 返回上一页;
+    ///   · 前侧键 XButton2 = 前进到下一页。
+    /// 语义是**浏览器式页面历史**(见 MainViewModel / PageHistory): 主窗口里任何切页都会被记住,
+    /// 返回能回到上一页(包括首页 / 设置等导航页), 前进能重做刚返回掉的那一页。
     ///
-    /// 两个侧键都当返回: 各家鼠标把拇指键映射成哪个 XButton 并不统一, 本应用也没有
-    /// "前进"这个语义可用(播放器那边同样处理)。
+    /// 内层优先: 动态详情 / 分区面板 / 内嵌页(UP 主主页等)仍先由返回逐层收起 ——
+    /// 前进**不进入**内层, 只在内层都收起后沿页面历史前进。
+    ///
+    /// 为什么用 PreviewMouseDown: 底部的按钮 / 滑块会吃掉普通 MouseDown, 隧道事件从根往下走,
+    /// 挂 Preview 就一定先经过我们这里。
     /// </summary>
     private void OnPreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
-        if (e.ChangedButton != MouseButton.XButton1 && e.ChangedButton != MouseButton.XButton2) return;
-        // 分区面板开着时, 侧键先把它收起来(优先级高于内嵌页, 因为面板压在最上层)
-        if (PartitionPanel.Visibility == Visibility.Visible)
+        if (e.ChangedButton == MouseButton.XButton1)
         {
-            e.Handled = true;
-            HidePartition();
+            if (TrySideBack()) e.Handled = true;
             return;
         }
-        if (EmbeddedHost.Visibility != Visibility.Visible) return;
-        e.Handled = true;
-        GoBackEmbedded();
+        if (e.ChangedButton == MouseButton.XButton2)
+        {
+            if (TrySideForward()) e.Handled = true;
+        }
+    }
+
+    /// <summary>侧键「返回」: 先逐层收内层(动态详情 / 分区面板 / 内嵌页), 再退页面历史。</summary>
+    private bool TrySideBack()
+    {
+        if (TryGoBackInnerLayers()) return true;
+        var current = _vm.Current;
+        return PageBackPolicy.IsChildPage(current)
+            ? _vm.GoBackFromChild(current)
+            : _vm.TryGoBack();
+    }
+
+    /// <summary>侧键「前进」: 内层可见时不吃(前进不进入内层), 否则沿页面历史前进。</summary>
+    private bool TrySideForward()
+    {
+        if (_dynamicDetailOpen ||
+            PartitionPanel.Visibility == Visibility.Visible ||
+            EmbeddedHost.Visibility == Visibility.Visible)
+            return false;
+        return _vm.TryGoForward();
+    }
+
+    /// <summary>
+    /// 收内层(由内到外): ①动态详情(评论输入面板先收面板) ②分区面板 ③内嵌页。
+    /// 返回 true = 确实收掉了一层。Esc 与侧键返回共用。
+    /// </summary>
+    private bool TryGoBackInnerLayers()
+    {
+        if (_dynamicDetailOpen)
+        {
+            // 与 Esc 原本的处理一致: 评论输入面板开着时先收面板, 再按一次才关详情。
+            if (DynamicDetailHost.IsComposerOpen) DynamicDetailHost.CloseComposer();
+            else CloseDynamicDetail();
+            return true;
+        }
+
+        // 分区面板压在内嵌页上面, 优先级更高(点开 logo 后它盖住整个内容区)。
+        if (PartitionPanel.Visibility == Visibility.Visible)
+        {
+            HidePartition();
+            return true;
+        }
+
+        if (EmbeddedHost.Visibility == Visibility.Visible)
+        {
+            GoBackEmbedded();
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Esc = 返回上一级(2026-11-28, 语义保持不变): 内层 → 子页面来源页; 导航页不动作。
+    ///
+    /// ★ 与鼠标侧键**不再完全相同**(2026-11-29): 侧键还额外沿页面历史前进/后退,
+    ///   Esc 仍只做"返回上一级" —— 用户没要求把 Esc 也变成浏览器后退, 保持原手感。
+    /// </summary>
+    /// <returns>true = 确实退了一层, 调用方据此决定吞不吞这次输入。</returns>
+    private bool TryGoBackOneLevel()
+    {
+        if (TryGoBackInnerLayers()) return true;
+
+        // ④ 子页面: 回到进入本页时的来源页(见 MainViewModel._origins 的说明)。
+        var current = _vm.Current;
+        if (!PageBackPolicy.IsChildPage(current)) return false;
+        return _vm.GoBackFromChild(current);
+    }
+
+    /// <summary>
+    /// Esc = 返回上一级(2026-11-28 用户要求, 走 <see cref="TryGoBackOneLevel"/>;
+    /// 与鼠标侧键不同, Esc 不做浏览器式页面后退)。
+    ///
+    /// ★★ 必须挂**冒泡**的 KeyDown, 不能挂 PreviewKeyDown:
+    ///   页面里的搜索框(TabSearchBox / SearchBox)自己就在 KeyDown 里处理 Esc(先清关键词、
+    ///   空了才收圆)。隧道事件从窗口根往下走, 比搜索框先到 —— 用 Preview 会把那一层抢掉,
+    ///   表现就是"在搜索框里按 Esc 直接被弹回上一页"。
+    ///   挂冒泡后, 搜索框处理完把事件标记成已处理, 这里根本收不到; 正是想要的顺序。
+    /// ★ 动态详情那层由 OnDynamicDetailKeyDown(Preview)接管(它更靠内), 这里再兜一次
+    ///   防重复处理; 焦点在可编辑输入框里时 Esc 属于输入框自己(例如私信草稿), 一律放行。
+    /// </summary>
+    private void OnBackKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Escape || e.Handled) return;
+        if (_dynamicDetailOpen) return;
+        if (Keyboard.FocusedElement is TextBox { IsReadOnly: false }) return;
+        if (TryGoBackOneLevel()) e.Handled = true;
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
@@ -313,6 +444,58 @@ public partial class MainWindow : FluentWindow
         // 首次显示不播入场动画: 窗口刚出来, 再叠一层淡入会很怪。
         ShowPage(_vm.Current, animate: false);
         _ = (PageOf(PageKey.Home) as HomePage)?.Init();
+        PrewarmLazyPages();
+    }
+
+    // ------------------------------------------------------------ 懒建页面预热
+
+    /// <summary>
+    /// 空闲预热「历史 / 收藏 / 稍后再看」三个懒建页面(2026-11-29)。
+    ///
+    /// ★ 为什么: 页面对象常驻 PageLayer、切页只切 Visibility, 于是"第一次进入"要付一次
+    ///   `new XxxPage()` 的整页 XAML 解析(在点击线程上同步执行, 界面会卡一下), 之后命中
+    ///   <see cref="_pages"/> 缓存就流畅了 —— 正是"首次卡、再进不卡"的根。
+    ///   这里把这三个页面的构造提前到**应用空闲**时做(每次空闲只建一个, 错开峰值),
+    ///   用户真正点击时直接命中缓存, 点击帧只剩"挂载 + 空墙布局"。
+    ///
+    /// ★ 只**构造**、不 `AttachPage`、不进可视树 ⇒ 不触发 Loaded、不发起任何网络请求。
+    /// ★ 只预热用户点名的三页, 不扩大常驻内存面。
+    /// ★ 用户若在预热前就点了某页, 走原懒建路径, 结果一致。
+    /// </summary>
+    private void PrewarmLazyPages()
+    {
+        var queue = new Queue<PageKey>();
+        queue.Enqueue(PageKey.History);
+        queue.Enqueue(PageKey.Favorites);
+        queue.Enqueue(PageKey.WatchLater);
+        PumpPrewarm(queue);
+    }
+
+    private void PumpPrewarm(Queue<PageKey> queue)
+    {
+        if (queue.Count == 0) return;
+        Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() =>
+        {
+            if (queue.Count == 0) return;
+            var key = queue.Dequeue();
+            // 已建过(用户先点过)就跳过; 构造失败也绝不影响导航
+            if (!_pages.ContainsKey(key))
+            {
+                try
+                {
+                    using (DiagnosticsState.BeginUiOperation("页面预热 " + key))
+                    {
+                        PageOf(key);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    App.ReportError(ex);
+                }
+            }
+            // 剩余页面在下一个空闲帧继续, 避免一次性吃掉一整帧
+            PumpPrewarm(queue);
+        }));
     }
 
     /// <summary>
@@ -341,7 +524,9 @@ public partial class MainWindow : FluentWindow
             //   窗口已经隐藏, 阻塞几十毫秒不会被看到; 否则托盘里的进程会一直占着
             //   一屏封面/卡片的工作集, 任务管理器里显得"关不掉"。
             //   正在播放视频时跳过 —— 阻塞式 GC 会让画面/声音抖一下。
-            if (!VlcCore.HasLivePlayers) MemoryTrim.RequestIdleRelease();
+            //   ★ 2026-12-05: 走到这里时窗口**已经 Hide()** 了(不可见), 所以显式传 false
+            //     才是本意 —— 完整的阻塞式释放 + 交还工作集: 用户看不见, 数字也立刻回落。
+            if (!VlcCore.HasLivePlayers) MemoryTrim.RequestIdleRelease(windowVisible: false);
             return;
         }
         base.OnClosing(e);
@@ -379,6 +564,12 @@ public partial class MainWindow : FluentWindow
     {
         if (page == null) return;
 
+        // ★ 2026-12-09: 清掉正文链接可能留下的鼠标捕获。
+        //   只读 RichTextBox 点击 @提及后, 捕获常常还留在原评论的文本框上; 打开内嵌页
+        //   等于换了"当前操作对象", 这时不清掉, 之后点主窗口任何位置都会被重定向回那个链接,
+        //   表现为"点哪又跳一次对方主页"、返回按钮也点不动(每次点击都在重新打开主页)。
+        MouseCaptureGuard.ReleaseFromRichTextLinks();
+
         // ★ 先把当前内嵌页压栈(2026-11-21): 从 UP 主页点进合集详情后, 返回要回到 UP 主页,
         //   而不是一路退到导航页。只有"从导航页第一次打开"时才清空历史。
         if (EmbeddedHost.Visibility == Visibility.Visible &&
@@ -395,6 +586,20 @@ public partial class MainWindow : FluentWindow
 
         DisplayEmbeddedPage(page, title, animate: true);
     }
+
+    /// <summary>
+    /// 内嵌层当前显示的**就是**这个 UP 的主页。
+    ///
+    /// ★ 2026-12-09: 防"同一个主页被重复压栈"。点击 @提及/头像时若目标主页已经开着,
+    ///   再 new 一个同样的 UserSpacePage 塞进内嵌层, 用户点一次「返回」只是回到另一份
+    ///   一模一样的主页, 看起来像"返回没反应, 连点几下才退出去"。
+    ///   调用方(NavigationDispatcher)据此直接复用现有页。
+    /// </summary>
+    public bool IsShowingUserSpace(long mid)
+        => mid > 0
+           && EmbeddedHost.Visibility == Visibility.Visible
+           && EmbeddedContent.Content is UserSpacePage page
+           && page.CurrentMid == mid;
 
     /// <summary>
     /// 内嵌页的「返回」: 有历史就弹回上一层, 没有才收起内嵌层露出导航页。
@@ -417,35 +622,38 @@ public partial class MainWindow : FluentWindow
     /// <summary>把指定页面放进内嵌层(不碰返回栈, 栈的入/出由调用方管理)。</summary>
     private void DisplayEmbeddedPage(FrameworkElement page, string title, bool animate)
     {
-        // 切页过渡还在跑时先把状态落定: 内嵌页会把整个 PageLayer 藏起来,
-        // 若此时有页面停在"内容半透明"的中途, 回来时会看到它没完全显示。
+        // 先落定导航页/上一段内嵌页的 Claude 入场, 再准备新页。
+        // 内嵌页会藏起整个 PageLayer, 不能让原页面停在内容半透明的中途。
         if (NavTransition.InFlight) NavTransition.FinishNow();
-
-        // 先放掉当前内嵌页: 同一时刻只留一个
-        EmbeddedContent.Content = null;
+        NavTransition.PrepareIncoming(page);
 
         EmbeddedTitle.Text = title;
         EmbeddedContent.Content = page;
+
+        // UP 主主页 / 番剧详情 / 合集详情 / 我的空间页的返回按钮放右上角
+        // (2026-11-27、2026-11-28 用户要求): 标题仍在左, 返回贴右。
+        // 按页面类型判断而不是按"谁调用了 ShowEmbeddedPage": 返回栈回弹的上一页也要还原同样的位置。
+        var backOnRight = page is UserSpacePage or BangumiPage or SpaceCollectionPage or UserCenterPage;
+        DockPanel.SetDock(EmbeddedBackButton, backOnRight ? Dock.Right : Dock.Left);
+        EmbeddedTitle.Margin = backOnRight ? new Thickness(0) : new Thickness(14, 0, 0, 0);
+
         // 页面层整体藏起来(显示中的那一页保持原状, 收起内嵌页后立刻还原, 不必重新布局)
         PageLayer.Visibility = Visibility.Collapsed;
+        EmbeddedHost.BeginAnimation(OpacityProperty, null);
+        EmbeddedHost.Opacity = 1;
         EmbeddedHost.Visibility = Visibility.Visible;
+        page.UpdateLayout();
 
         if (animate)
         {
-            // 淡入 + 轻微上浮, 和切换导航页的入场观感保持一致
-            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-            EmbeddedHost.BeginAnimation(OpacityProperty,
-                new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(200)) { EasingFunction = ease });
-            page.RenderTransform = new TranslateTransform(0, 12);
-            ((TranslateTransform)page.RenderTransform).BeginAnimation(
-                TranslateTransform.YProperty,
-                new DoubleAnimation(12, 0, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease });
+            // 与导航页完全相同的 Claude 入场: 170ms 淡入 + 8px 上浮, 不再单独维护一套参数。
+            NavTransition.Enter(page);
         }
         else
         {
-            EmbeddedHost.BeginAnimation(OpacityProperty, null);
-            EmbeddedHost.Opacity = 1;
-            page.RenderTransform = null;
+            // 返回栈弹回时上一页仍保留原状, 不重播入场。
+            NavTransition.Cancel();
+            NavTransition.ResetVisual(page);
         }
 
         // 触发源可能在别的窗口上(例如在播放器里点了 UP 主头像)。
@@ -463,8 +671,9 @@ public partial class MainWindow : FluentWindow
     {
         // 收起内嵌层 = 整段内嵌浏览结束, 历史一并清掉(下个入口重新开始)
         _embeddedHistory.Clear();
+        // 收起时先取消内嵌页入场, 避免旧 Completed 回调在页面释放后继续改视觉状态。
+        if (NavTransition.InFlight) NavTransition.FinishNow();
         if (EmbeddedHost.Visibility != Visibility.Visible) return;
-        // 先清掉淡入动画: 不然下次显示时 Opacity 的动画值还挂着, 会跳过入场动画直接跳满
         EmbeddedHost.BeginAnimation(OpacityProperty, null);
         EmbeddedHost.Opacity = 0;
         EmbeddedHost.Visibility = Visibility.Collapsed;
@@ -526,7 +735,7 @@ public partial class MainWindow : FluentWindow
 
     // ------------------------------------------------------------ 切页过渡
 
-    /// <summary>切页过渡。逻辑与理由见 <see cref="PageTransition"/>。</summary>
+    /// <summary>切页过渡。导航页与内嵌页统一使用 Claude 风格, 见 <see cref="PageTransition"/>。</summary>
     private PageTransition? _navTransition;
 
     private PageTransition NavTransition => _navTransition ??= new PageTransition();
@@ -547,11 +756,10 @@ public partial class MainWindow : FluentWindow
     /// ★ 新页一定先在**旧页仍然完整可见**的时候完成布局，然后再播过渡；
     ///   所以无论页面多重建、第一次建页要多久，用户看到的都是旧页，不会出现白底。
     ///
-    /// ★★ 2026-11-07 第四次: 过渡改为 fade-through —— **先淡出旧页内容、再换页、再淡入新页内容**。
-    ///   上一版是交叉淡化(新页不透明待在下面、旧页淡出), 那 200ms 里两页内容按比例叠在
-    ///   同一个位置, 用户看到的就是"第一张页面和第二张页面叠在一起"。现在任何一帧都只有
-    ///   一页的内容可见; 页面底色(半透明)全程不动, 所以也不会露出窗口底色闪白。
-    ///   细节见 <see cref="PageTransition"/>。
+    /// ★ 2026-12-05: 默认改为 Claude 网页式入场 —— 旧页保持完整, 新页在旧页遮挡下布局;
+    ///   起播同一拍换页并显示新页底色, 内容在 170ms 内快速淡入 + 上浮 8px。
+    ///   整段只有一层内容参与动画, 不叠化新旧页面, 也不做缩放/位图缓存。
+    ///   内嵌页同样复用 <see cref="PageTransition.Enter"/>, 全应用只保留这一套切页动画。
     /// </summary>
     private void ShowPage(PageKey key, bool animate)
     {
@@ -561,6 +769,13 @@ public partial class MainWindow : FluentWindow
         // 在途过渡先立即落定, 再建页/换页: 否则"建一个很重的页面"会卡住正在跑的动画
         // (首次建页要解析整棵 XAML, 首页实测 ~360ms)。
         if (NavTransition.InFlight) NavTransition.FinishNow();
+
+        // ★ 诊断标记(2026-11-28): 建页 + 整页布局是已知最慢的 UI 路径之一
+        //   (首次建首页实测 ~360ms, 之后还有目标页的 UpdateLayout)。
+        //   冻结看门狗靠这个标记判断 UI 线程卡在哪(见 DiagnosticsState.BeginUiOperation)。
+        //   ★ 标记必须包住 **PageOf(真正建页)** —— 只包 ShowAnimated 的话,
+        //     最慢的那一段(解析整棵 XAML)反而落在标记外面, 等于没测到。
+        using var _pageScope = DiagnosticsState.BeginUiOperation("切换页面到 " + key);
 
         var target = PageOf(key);
 
@@ -589,7 +804,7 @@ public partial class MainWindow : FluentWindow
         }
 
         // 页面本身与它的内容都复位成不透明 —— 上一次过渡被打断时内容可能停在 0。
-        PageTransition.ResetVisual(page);
+        NavTransition.ResetVisual(page);
         page.Visibility = Visibility.Visible;
         page.IsHitTestVisible = true;
         Panel.SetZIndex(page, 1);
@@ -599,7 +814,7 @@ public partial class MainWindow : FluentWindow
         MemoryTrim.RequestTrim();
     }
 
-    /// <summary>带 Win11 Fluent 过渡地切到某一页。见 <see cref="ShowPage"/> 的说明。</summary>
+    /// <summary>带 Claude 风格入场地切到某一页。见 <see cref="ShowPage"/> 的说明。</summary>
     private void ShowAnimated(FrameworkElement target)
     {
         AttachPage(target);
@@ -620,22 +835,24 @@ public partial class MainWindow : FluentWindow
         // 目标页先完成布局: 此刻旧页仍然完整地盖在上面, 这里花多少时间用户都看不到白底。
         // (之前显示过的页面是 Collapsed 回来的, 布局状态还在, 这一句通常只要十几毫秒。)
         // ★ 必须在 Visible **之前**把它整页置为不可见: 页面底色是半透明的, 以不透明状态
-        //   上屏哪怕一帧, 也会和旧页底色叠成更深的一档(见 PageTransition.PrepareIncoming)。
-        PageTransition.PrepareIncoming(target);
+        //   上屏哪怕一帧, 也会和旧页底色叠成更深的一档(见 NavTransition.PrepareIncoming)。
+        //   起播时策略会在同一拍点亮新页底色, 内容此时仍为 0, 不会与旧页内容重叠。
+        NavTransition.PrepareIncoming(target);
         target.Visibility = Visibility.Visible;
         target.IsHitTestVisible = false;
         // 旧页还完整盖在上面, 这里补刷挂起的屏蔽视图 —— 花的时间藏在过渡里, 用户看不到
         FilterService.Instance.RefreshPendingVisible();
         target.UpdateLayout();
 
-        // 旧页保持可见, 内容淡出; 中点换页; 新页内容再淡入。
+        // 旧页保持完整且锁定点击; 策略起播时换页, 新页内容再快速淡入。
         outgoing.Visibility = Visibility.Visible;
         outgoing.IsHitTestVisible = false;
 
         NavTransition.Run(outgoing, target,
             swap: () =>
             {
-                // 中点: 两页内容都是 0, 此刻收起旧页、把新页提到上面, 看不到任何跳变。
+                // Claude 策略在起播同一拍调用: 旧页内容仍完整, 新页内容为 0;
+                // 收起旧页后新页只有底色, 随后内容淡入, 不存在两页内容同屏的帧。
                 outgoing.Visibility = Visibility.Collapsed;
                 Panel.SetZIndex(target, 2);
                 Panel.SetZIndex(outgoing, 0);
@@ -670,7 +887,7 @@ public partial class MainWindow : FluentWindow
     /// </summary>
 
     /// <summary>
-    /// 从「我的」页点某个收藏夹卡片: 切到收藏页并直接选中那个夹。
+    /// 按夹打开收藏页: 切过去并直接选中那个夹(供"按夹跳转"的入口使用)。
     /// 与 NavigateToRegion 同一套路 —— 不新开窗口, 走导航栏那套切页。
     /// </summary>
     public void OpenFavFolder(FavFolder folder)
@@ -934,6 +1151,8 @@ public partial class MainWindow : FluentWindow
 
     private void OnDynamicDetailKeyDown(object sender, KeyEventArgs e)
     {
+        // 设置页录制快捷键时, Esc 用于取消录制, 不能顺手把动态详情关掉
+        if (ShortcutBox.IsAnyCapturing) return;
         if (e.Key != Key.Escape || !_dynamicDetailOpen) return;
         if (DynamicDetailHost.IsComposerOpen)
         {

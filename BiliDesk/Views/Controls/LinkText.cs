@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
@@ -6,6 +7,7 @@ using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using BiliDesk.Helpers;
+using BiliDesk.Models;
 using BiliDesk.Utils;
 
 namespace BiliDesk.Views.Controls;
@@ -32,6 +34,23 @@ public class LinkText : RichTextBox
         set => SetValue(TextProperty, value);
     }
 
+    /// <summary>
+    /// 正文里的表情: 短代码(`[脱单doge]`) → 图片。
+    ///
+    /// ★ 2026-11-28 修"图文动态正文不显示表情": 动态接口只给纯文本 + 表情表,
+    ///   这里在链接切分之后再扫短代码, 换成内联图片(见 RichTextBuilder.AppendTextWithEmotes)。
+    /// ★ 链接段不扫表情: URL 里的 `[xx]` 是查询参数, 不是表情。
+    /// </summary>
+    public static readonly DependencyProperty EmotesProperty = DependencyProperty.Register(
+        nameof(Emotes), typeof(IReadOnlyDictionary<string, MsgEmote>), typeof(LinkText),
+        new PropertyMetadata(null, OnTextChanged));
+
+    public IReadOnlyDictionary<string, MsgEmote>? Emotes
+    {
+        get => (IReadOnlyDictionary<string, MsgEmote>?)GetValue(EmotesProperty);
+        set => SetValue(EmotesProperty, value);
+    }
+
     public LinkText()
     {
         IsReadOnly = true;
@@ -51,7 +70,10 @@ public class LinkText : RichTextBox
         RichTextWheel.ForwardToParent(this);
         Document = new FlowDocument
         {
-            PagePadding = new Thickness(0),
+            // ★★ 一开始就写成文档视图排版时用的值(5,0,5,0), 绝不在排版阶段再改它 ——
+            //   否则会触发 WPF 文本引擎的 "Line length is out of sync" FailFast,
+            //   详见 CommentText.DocumentPagePadding 的崩溃说明(#155/#157/#158)。
+            PagePadding = CommentText.DocumentPagePadding,
             // 别让 FlowDocument 自作主张加列宽(窄栏里的文字会提前换行)
             ColumnWidth = double.PositiveInfinity
         };
@@ -71,19 +93,56 @@ public class LinkText : RichTextBox
         menu.Items.Add(copy);
         ContextMenu = menu;
 
-        // ★★ 钉住 PagePadding = 0(与 CommentText 同一个坑):
-        //   构造函数里写的 0 撑不过第一次排版, 文档视图会把它改回 5,
-        //   于是正文整体比同栏的其它文字右缩 5px。见 CommentText 的详细说明。
-        DependencyPropertyDescriptor.FromProperty(FlowDocument.PagePaddingProperty, typeof(FlowDocument))
-            .AddValueChanged(Document, (_, _) =>
-            {
-                if (Document.PagePadding != default)
-                    Document.PagePadding = new Thickness(0);
-            });
+        // ★★ PagePadding 不再挂运行时监听: 旧版"变回 5 就拨回 0"会在排版过程中改文档宽度,
+        //   触发 TextParaClient 的 "Line length is out of sync" FailFast(#155/#157/#158)。
+        //   排版阶段零变更; 代价是正文左/右各多 5px 内边距(可接受)。
+
+        // ★ 行距(2026-12-05 修"设置页切换行距没变化"): RichTextBox 没有 LineHeight,
+        //   必须设在 Document 上, 再靠 Block.LineHeight 的 Inherits 传给每个段落。
+        //   详见 UiTextScale.BindRichTextLineHeight 的说明。
+        SyncLineHeight();
+    }
+
+    /// <summary>上次绑行距时用的设计字号(0 = 还没绑过)。</summary>
+    private double _lineHeightBoundFor;
+
+    /// <summary>字号变化时重绑行距键(理由见 CommentText.OnPropertyChanged)。</summary>
+    protected override void OnPropertyChanged(DependencyPropertyChangedEventArgs e)
+    {
+        base.OnPropertyChanged(e);
+        if (e.Property == TextElement.FontSizeProperty) SyncLineHeight();
+    }
+
+    /// <summary>把 Document 的行距绑到"当前设计字号"对应的行高令牌上(幂等)。</summary>
+    private void SyncLineHeight()
+    {
+        var design = UiTextScale.DesignSizeOf(FontSize);
+        if (Math.Abs(design - _lineHeightBoundFor) < 0.001) return;
+        _lineHeightBoundFor = design;
+        UiTextScale.BindRichTextLineHeight(this);
     }
 
     private static void OnTextChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
-        => ((LinkText)d).Rebuild();
+    {
+        // 已加载时排到渲染前的一帧重建, 避免在 WPF 排版/渲染过程中改文本树(#155 FailFast)。
+        var self = (LinkText)d;
+        if (self.IsLoaded) self.ScheduleRebuild();
+        else self.Rebuild();
+    }
+
+    /// <summary>是否已排了一次重建(合并 Text/Emotes 连续变化)。</summary>
+    private bool _rebuildScheduled;
+
+    private void ScheduleRebuild()
+    {
+        if (_rebuildScheduled) return;
+        _rebuildScheduled = true;
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.DataBind, new Action(() =>
+        {
+            _rebuildScheduled = false;
+            Rebuild();
+        }));
+    }
 
     /// <summary>把文档里所有文字取出来(右键"复制全文"用; 不依赖 Text 依赖属性)。</summary>
     private string DocumentText()
@@ -108,6 +167,8 @@ public class LinkText : RichTextBox
 
     private void Rebuild()
     {
+        // PagePadding 由文档视图固定为 5,0,5,0(见 CommentText.DocumentPagePadding),
+        // 不再用负边距去抢那 5px(Block.Margin 不接受负值, 且排版中改宽度会触发 #155 FailFast)。
         var p = new Paragraph { Margin = new Thickness(0) };
         Document.Blocks.Clear();
         Document.Blocks.Add(p);
@@ -118,16 +179,21 @@ public class LinkText : RichTextBox
         // 绝大多数正文没有链接: 先做一次便宜的判断, 再决定要不要逐段切
         if (!LinkParser.MightContainLink(text))
         {
-            RichTextBuilder.AppendText(p, text);
+            RichTextBuilder.AppendTextWithEmotes(p.Inlines, text, Emotes, FontSize);
             return;
         }
 
         foreach (var seg in LinkParser.Split(text))
         {
             if (seg.IsLink)
+            {
+                // 链接段不扫表情: URL 里的 [xx] 是查询参数, 不是表情
                 p.Inlines.Add(RichTextBuilder.CreateLink(seg.Text, seg.Url, this));
+            }
             else
-                RichTextBuilder.AppendText(p, seg.Text);
+            {
+                RichTextBuilder.AppendTextWithEmotes(p.Inlines, seg.Text, Emotes, FontSize);
+            }
         }
     }
 }

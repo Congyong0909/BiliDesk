@@ -13,18 +13,21 @@ public class TvNavigationTests
     }
 
     [Fact]
-    public void LeftAndRightSeekWithOrWithoutTheMainControls()
+    public void LeftAndRightSeekWhenTheMainControlsAreHiddenOrProgressIsFocused()
     {
         Assert.Equal(TvPlayerAction.SeekBack, TvNavigation.PlayerAction(TvPlayerLayer.Hidden, TvKey.Left));
         Assert.Equal(TvPlayerAction.SeekForward, TvNavigation.PlayerAction(TvPlayerLayer.Hidden, TvKey.Right));
-        Assert.Equal(TvPlayerAction.SeekBack, TvNavigation.PlayerAction(TvPlayerLayer.Controls, TvKey.Left));
-        Assert.Equal(TvPlayerAction.SeekForward, TvNavigation.PlayerAction(TvPlayerLayer.Controls, TvKey.Right));
+        Assert.Equal(TvPlayerAction.SeekBack, TvNavigation.PlayerAction(TvPlayerLayer.Controls, TvKey.Left, progressFocused: true));
+        Assert.Equal(TvPlayerAction.SeekForward, TvNavigation.PlayerAction(TvPlayerLayer.Controls, TvKey.Right, progressFocused: true));
         Assert.Equal(TvPlayerAction.VolumeUp, TvNavigation.PlayerAction(TvPlayerLayer.Hidden, TvKey.Up));
         Assert.Equal(TvPlayerAction.VolumeDown, TvNavigation.PlayerAction(TvPlayerLayer.Hidden, TvKey.Down));
-        Assert.Equal(TvPlayerAction.Move, TvNavigation.PlayerAction(TvPlayerLayer.Controls, TvKey.Up));
-        Assert.Equal(TvPlayerAction.Move, TvNavigation.PlayerAction(TvPlayerLayer.Controls, TvKey.Down));
+        Assert.Equal(TvPlayerAction.Move, TvNavigation.PlayerAction(TvPlayerLayer.Controls, TvKey.Up, progressFocused: true));
+        Assert.Equal(TvPlayerAction.Move, TvNavigation.PlayerAction(TvPlayerLayer.Controls, TvKey.Down, progressFocused: true));
         foreach (TvKey key in new[] { TvKey.Left, TvKey.Right, TvKey.Up, TvKey.Down })
+        {
+            Assert.Equal(TvPlayerAction.Move, TvNavigation.PlayerAction(TvPlayerLayer.Controls, key));
             Assert.Equal(TvPlayerAction.Move, TvNavigation.PlayerAction(TvPlayerLayer.Menu, key));
+        }
     }
 
     [Fact]

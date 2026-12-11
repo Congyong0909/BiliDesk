@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -44,7 +44,7 @@ public partial class ApiClient
     /// </summary>
     public async Task<(bool ok, string? err, List<CommentItem> items, long total, long next, bool isEnd)>
         GetCommentsAsync(long aid, int count = 20, int mode = 3, long next = 0,
-            int type = 1, long upperMid = 0)
+            int type = 1, long upperMid = 0, long seekRpid = 0)
     {
         var result = new List<CommentItem>();
         var total = 0L;
@@ -62,6 +62,10 @@ public partial class ApiClient
             // 首屏不带游标; 之后原样带上上一页的 cursor.next。
             // ★ 不要再带 pn: 这个接口不认页码, 带着只会让人误以为"分页是靠 pn 做的"。
             if (next > 0) ps["next"] = next.ToString();
+            // ★ seek_rpid(2026-12-04): 让接口直接返回**包含某条评论的那一页**,
+            //   用于消息页「点击回复 → 播放器定位到这条评论」。服务端不认时会被忽略
+            //   (等价于普通首屏), 所以带上不会有副作用。
+            if (seekRpid > 0) ps["seek_rpid"] = seekRpid.ToString();
             // ★ fingerprint: 按**登录态**决定带不带 Cookie。
             //
             // 实测(2026-09-25, 冷启动单请求, 同一个 aid):
@@ -218,7 +222,11 @@ public partial class ApiClient
             ParentRpid = GetLongLoose(e, "parent"),
             LikeCount = GetIntSafe(e, "like"),
             IsLiked = myAction == 1,
-            IsDisliked = myAction == 2
+            IsDisliked = myAction == 2,
+            // 删除入口的判定依据: 当前登录用户 + 本条所在稿件/动态的作者。
+            // ★ 解析时快照, 见 CommentItem.SelfMid 的说明。
+            SelfMid = SessionManager.Instance.HasLogin ? ParseMid() : 0,
+            OwnerMid = upperMid
         };
 
         if (e.TryGetProperty("member", out var m))
@@ -233,6 +241,39 @@ public partial class ApiClient
 
         // UP 标: 评论者就是本稿件 UP 主本人
         item.IsUp = upperMid > 0 && item.Mid == upperMid;
+
+        // UP 主觉得很赞: up_action.like。
+        // ★ 接口实测(2026-11-27 抓 /x/v2/reply/main, 333 条样本):
+        //   up_action 在**评论条目顶层**, 且**从不为 null**(333/333 条都带这个键);
+        //   里面的 like 是**真 bool**(true/false), 不是 0/1 数字。
+        //   所以下面的数字分支只是防御性兜底 —— 但它必须用 GetDouble 取,
+        //   因为 JsonElement.TryGetInt32 遇到 "1.0" 这种小数会直接返回 false
+        //   (实测确认), 写成 TryGetInt32 等于这条兜底路径永远走不通。
+        if (e.TryGetProperty("up_action", out var upAction) &&
+            upAction.ValueKind == JsonValueKind.Object &&
+            upAction.TryGetProperty("like", out var upLiked))
+        {
+            item.IsUpLiked = upLiked.ValueKind == JsonValueKind.True ||
+                (upLiked.ValueKind == JsonValueKind.Number && upLiked.GetDouble() != 0);
+        }
+
+        // "UP主觉得很赞"这段**文案从接口取**(card_label[].text_content),
+        // 官方改了文案我们跟着改, 不用等发版。取不到才回落到写死的默认文案。
+        // ★ card_label 是**通用角标数组**(带 text_color / label_color 等一堆字段),
+        //   将来 B 站可能往里塞别的角标 —— 所以只认 type 显式等于 0 的那一个。
+        //   (不能用"没 type 就当 0": 缺字段时 GetIntSafe 返回 0, 将来会误认。)
+        if (item.IsUpLiked &&
+            e.TryGetProperty("card_label", out var labels) && labels.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var label in labels.EnumerateArray())
+            {
+                if (label.ValueKind != JsonValueKind.Object) continue;
+                if (!label.TryGetProperty("type", out var labelType)) continue;
+                if (labelType.ValueKind != JsonValueKind.Number || labelType.GetDouble() != 0) continue;
+                var text = GetStr(label, "text_content").Trim();
+                if (text.Length > 0) { item.UpLikedText = text; break; }
+            }
+        }
 
         // IP 属地。接口给的是 `reply_control.location`, 形如 "IP属地：上海";
         // 它**本来就是带前缀的展示串**, 所以直接取用、不再自己拼"IP属地"。
@@ -279,6 +320,24 @@ public partial class ApiClient
         //   所以只能按 B 站网页版的规则自己扫(见 CommentItem.Mentions 的说明)。
         foreach (var name in MentionParser.Parse(item.Content))
             item.Mentions.Add(name);
+
+        // @提及的**结构化目标**(2026-12-06 新增, 修"@ 的人点不进主页"):
+        // content.members[] 是 @ 到的用户对象数组({mid,uname,avatar,...}),
+        // 拿它建"昵称→mid"映射, 界面就能把正文里的 @昵称 做成可点击的 Hyperlink。
+        // ★ 实测 /x/v2/reply/main 与 /x/v2/reply/reply 的 content 都带 members
+        //   (样例: message="@铭-逝忆", members[0].mid="45845312", uname="铭-逝忆")。
+        // ★ mid 实测可能以**字符串**下发, 必须走 GetLongLoose(GetLong 会读成 0)。
+        if (c.ValueKind == JsonValueKind.Object &&
+            c.TryGetProperty("members", out var members) && members.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var mem in members.EnumerateArray())
+            {
+                if (mem.ValueKind != JsonValueKind.Object) continue;
+                var uname = GetStr(mem, "uname").Trim();
+                var umid = GetLongLoose(mem, "mid");
+                if (uname.Length > 0 && umid > 0) item.MentionMids[uname] = umid;
+            }
+        }
 
         // 评论图片(2026-10-31 新增): content.pictures 数组, 带图评论才有。
         // ★ 字段名带 img_ 前缀(img_src/img_width/img_height/img_size), 与 emote 那套不同名。

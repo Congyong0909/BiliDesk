@@ -16,18 +16,17 @@
         ★ 搜索框是**浮层**: 它和 tab 胶囊同处一行(见页面 XAML 的 StickyRow),
           展开时只改自己的宽度, tab 胶囊不会跟着动; 收藏夹很多时它会盖住胶囊右端,
           收起后原样让出来。
-        ★ 背景/描边/投影与页面吸顶胶囊同一套(FrostedPanelBrush + CardBorderBrush),
+        ★ 背景/描边/投影与页面吸顶胶囊同一套(FrostedPanelBrush + TabCapsuleBorderBrush),
           保证"它就是 tab 栏的一部分"。
     -->
     <Grid>
         <!-- 磨砂圆底。Effect 挂在这层空 Border 上, 不要挂到内容上 —— 否则文字会被
-             整棵子树栅格化而发糊(与 FloatingIconButtonStyle 同一个坑)。 -->
+             整棵子树栅格化而发糊(与 FloatingIconButtonStyle 同一个坑)。
+             投影统一用全局 CapsuleShadowEffect(2026-12-04), 与各页吸顶胶囊同一档。 -->
         <Border x:Name="Shell" CornerRadius="22"
                 Background="{DynamicResource FrostedPanelBrush}"
-                BorderBrush="{DynamicResource CardBorderBrush}" BorderThickness="1">
-            <Border.Effect>
-                <DropShadowEffect BlurRadius="14" ShadowDepth="1" Opacity="0.08" />
-            </Border.Effect>
+                BorderBrush="{DynamicResource TabCapsuleBorderBrush}" BorderThickness="1"
+                Effect="{StaticResource CapsuleShadowEffect}">
         </Border>
 
         <!-- 放大镜: 收起/展开都在同一个位置, 展开时它自然变到输入框左端 -->
@@ -45,7 +44,7 @@
                      Foreground="{DynamicResource TextPrimaryBrush}"
                      CaretBrush="{DynamicResource TextPrimaryBrush}"
                      SelectionBrush="{DynamicResource AccentBrush}"
-                     FontSize="12.5" Padding="30,0,26,0"
+                     FontSize="{DynamicResource Fs125}" Padding="30,0,26,0"
                      VerticalContentAlignment="Center"
                      FocusVisualStyle="{x:Null}"
                      TextChanged="OnTextChanged"
@@ -54,7 +53,7 @@
                      Text="{Binding Text, RelativeSource={RelativeSource AncestorType=UserControl}, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
 
             <TextBlock x:Name="Placeholder" Text="搜索"
-                       FontSize="12.5" VerticalAlignment="Center"
+                       FontSize="{DynamicResource Fs125}" VerticalAlignment="Center"
                        Margin="30,0,26,0" IsHitTestVisible="False"
                        Foreground="{DynamicResource TextTertiaryBrush}" />
 
@@ -74,7 +73,8 @@
         <Button x:Name="OpenButton" Padding="0"
                 HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
                 Cursor="Hand" FocusVisualStyle="{x:Null}"
-                ToolTip="搜索" Click="OnOpenClick">
+                ToolTip="{Binding PlaceholderText, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                Click="OnOpenClick">
             <Button.Template>
                 <ControlTemplate TargetType="Button">
                     <Border x:Name="Bd" CornerRadius="22" Background="Transparent" />

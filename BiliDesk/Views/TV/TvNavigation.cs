@@ -13,17 +13,18 @@ internal static class TvNavigation
 
     internal static bool CanWrapFromFooter(bool repeat, long now, long allowedAt) => !repeat && now >= allowedAt;
 
-    internal static TvPlayerAction PlayerAction(TvPlayerLayer layer, TvKey key) => (layer, key) switch
+    internal static TvPlayerAction PlayerAction(TvPlayerLayer layer, TvKey key, bool progressFocused = false) =>
+        (layer, key, progressFocused) switch
     {
-        (TvPlayerLayer.Hidden or TvPlayerLayer.Controls, TvKey.Left) => TvPlayerAction.SeekBack,
-        (TvPlayerLayer.Hidden or TvPlayerLayer.Controls, TvKey.Right) => TvPlayerAction.SeekForward,
-        (TvPlayerLayer.Hidden, TvKey.Up) => TvPlayerAction.VolumeUp,
-        (TvPlayerLayer.Hidden, TvKey.Down) => TvPlayerAction.VolumeDown,
-        (TvPlayerLayer.Hidden, TvKey.Confirm) => TvPlayerAction.ShowControls,
-        (TvPlayerLayer.Hidden, TvKey.Back) => TvPlayerAction.Exit,
-        (TvPlayerLayer.Controls, TvKey.Back) => TvPlayerAction.HideControls,
-        (TvPlayerLayer.Menu, TvKey.Back) => TvPlayerAction.CloseMenu,
-        (_, TvKey.Confirm) => TvPlayerAction.Invoke,
+        (TvPlayerLayer.Hidden, TvKey.Left, _) or (TvPlayerLayer.Controls, TvKey.Left, true) => TvPlayerAction.SeekBack,
+        (TvPlayerLayer.Hidden, TvKey.Right, _) or (TvPlayerLayer.Controls, TvKey.Right, true) => TvPlayerAction.SeekForward,
+        (TvPlayerLayer.Hidden, TvKey.Up, _) => TvPlayerAction.VolumeUp,
+        (TvPlayerLayer.Hidden, TvKey.Down, _) => TvPlayerAction.VolumeDown,
+        (TvPlayerLayer.Hidden, TvKey.Confirm, _) => TvPlayerAction.ShowControls,
+        (TvPlayerLayer.Hidden, TvKey.Back, _) => TvPlayerAction.Exit,
+        (TvPlayerLayer.Controls, TvKey.Back, _) => TvPlayerAction.HideControls,
+        (TvPlayerLayer.Menu, TvKey.Back, _) => TvPlayerAction.CloseMenu,
+        (_, TvKey.Confirm, _) => TvPlayerAction.Invoke,
         _ => TvPlayerAction.Move
     };
 

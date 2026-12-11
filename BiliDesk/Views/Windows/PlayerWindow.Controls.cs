@@ -85,7 +85,7 @@ public partial class PlayerWindow : FluentWindow
     /// 鼠标捕获丢失(拖出窗口后松开、Alt+Tab、弹窗抢焦点…): 同样要收尾。
     ///
     /// ★ 没有这条的话, 上面那条 Up 收不到时 _isSeeking 会一直为真 —— 进度条不再回写、
-    ///   控制栏不再自动隐藏、Sponsor 跳转全停, 整个播放器像"卡住了"。这是必须的兜底。
+    ///   控制栏不再自动隐藏, 整个播放器像"卡住了"。这是必须的兜底。
     /// </summary>
     private void OnProgressSliderLostMouseCapture(object sender, MouseEventArgs e)
     {
@@ -128,10 +128,39 @@ public partial class PlayerWindow : FluentWindow
     }
 
     /// <summary>
+    /// 滑块轨道的可用区间: (起点偏移, 可用宽度)。
+    ///
+    /// 为什么不能直接用 Slider 的宽度: Slider 的 Value 0..Max 对应的是**滑块中心**的行程 ——
+    /// 滑块本身有宽度(这里是个 11px 的圆点), 于是中心在 x = 半宽 .. 宽-半宽 之间移动。
+    /// 直接按控件宽度做比例, 两端各会偏掉半个滑块(约 3.5px), 长视频里看不出来,
+    /// 但短视频(几十秒铺满整条)上就明显了。取模板里的 PART_Track 拿真实尺寸最准。
+    ///
+    /// ★ 进度条拖动 / 时刻气泡 / 松手时的 seek / 章节刻度全部走这一套公式,
+    ///   任何一处单独按控件宽度算都会让"气泡说到 12:34、实际跳到 12:31"。
+    /// </summary>
+    private (double offset, double usable) TrackMetrics()
+    {
+        try
+        {
+            if (ProgressSlider?.Template?.FindName("PART_Track", ProgressSlider) is Track track &&
+                track.ActualWidth > 0)
+            {
+                var thumb = track.Thumb?.ActualWidth ?? 0;
+                return (thumb / 2, Math.Max(1, track.ActualWidth - thumb));
+            }
+        }
+        catch
+        {
+            // 模板还没应用(或以后换了模板) -> 走下面的兜底
+        }
+        return (0, Math.Max(1, ProgressSlider?.ActualWidth ?? 0));
+    }
+
+    /// <summary>
     /// 把"指针在进度条内的横坐标"换算成量程值(0~1000), 同步滑块并更新气泡。
     ///
     /// ★ 换算用 <see cref="TrackMetrics"/> 的真实行程(滑块中心从 halfThumb 走到 width-halfThumb),
-    ///   与 SponsorMarks 色块、时刻气泡、以及松手时的 seek 全部同一套公式 ——
+    ///   与时刻气泡、以及松手时的 seek 全部同一套公式 ——
     ///   否则"气泡说到 12:34、实际跳到 12:31"这种偏差在长视频里非常刺眼。
     /// ★ 指针拖出轨道时夹到两端: 拖过头就是"跳到片头/片尾", 而不是失控。
     /// </summary>
@@ -172,20 +201,51 @@ public partial class PlayerWindow : FluentWindow
         if (_closing || ProgressHint == null || ProgressHintLayer == null) return;
         if (_mp == null || _mp.Length <= 0) return;   // 直播/本地文件没有总时长, 没什么可提示
 
+        // 记住这一次的目标值: 快照异步到达时用它补画(见 PlayerWindow.Thumbnail.cs 的
+        // RefreshThumbnailIfVisible), 这样即使用户把指针停住不动, 图也能自己出来。
+        _thumbPreview.LastHintValue = sliderValue;
+
         // 目标时间与真正 seek 的换算**必须一致** —— 否则气泡显示的时间和实际落点对不上,
         // 用户会以为跳错了。公式见 SeekTo / FinishProgressScrub。
         var targetMs = (long)Math.Round(sliderValue / 1000.0 * _mp.Length);
         targetMs = Math.Clamp(targetMs, 0, _mp.Length);
 
-        ProgressHintText.Text = FormatClock(TimeSpan.FromMilliseconds(targetMs));
+        // 时间读数有两个宿主(2026-12-04): 带图形态压在画面底部居中, 回退形态在图框下方。
+        // ★ 两个都写: 由 SetThumbFrameVisible 决定此刻哪个可见, 这里不该关心。
+        var clock = FormatClock(TimeSpan.FromMilliseconds(targetMs));
+        ProgressHintText.Text = clock;
+        if (ProgressHintTimeOverlay != null) ProgressHintTimeOverlay.Text = clock;
         // 章节名(2026-11-21): 气泡第二行, 指针落在某一章里才显示。
         // ★ 用同一个 targetMs 查: 气泡说的章与实际会跳到的地方永远一致(与时间行的理由相同)。
+        // ★ 2026-12-04: 底板改透明后, 章名外面套了一层深色胶囊(ProgressHintChapterChip),
+        //   所以要切的是**胶囊**的可见性 —— 只切里面的 TextBlock 会留下一个空胶囊。
         if (ProgressHintChapter != null)
         {
             var chapter = ChapterAt(targetMs);
             ProgressHintChapter.Text = chapter;
-            ProgressHintChapter.Visibility =
-                chapter.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            var chip = ProgressHintChapterChip ?? (ProgressHintChapter.Parent as FrameworkElement);
+            if (chip != null)
+                chip.Visibility = chapter.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        // 画面预览(2026-11-29): 按同一个 targetMs 取该时刻的雪碧图帧。
+        // ★ 必须在 Measure 之前调用: 有预览时气泡会多出 192×108 的图框, 先定好尺寸,
+        //   下面的 Measure/定位才会把气泡摆在正确的高度与位置(否则图一上屏就压到轨道上)。
+        UpdateProgressThumbnail(targetMs);
+
+        // ★★★ 2026-11-29 修「鼠标移上去, 气泡/预览图先闪到右下角再归位」:
+        //   根因是 **Collapsed 的 FrameworkElement 调 Measure() 得到的是 0×0**
+        //   (WPF 对不可见元素不做测量)。原顺序是先 Measure 再 Visibility=Visible,
+        //   于是第一帧拿 w=0/h=0 去算位置 → x=centerX、y=-6, 气泡从指针的右下角冒出来;
+        //   直到下一次 MouseMove(元素已可见、Measure 正常)才用真实尺寸纠正, 肉眼就是"闪一下再归位"。
+        //   修法: 先让它**可见但透明**(opacity=0), 此时 Measure 拿到真实尺寸并算准位置,
+        //   落位后再点亮 opacity —— 定位在同一帧内完成, 中间态看不到。
+        //   老的「时长气泡」一直是同一处代码, 所以这个 bug 之前也有。
+        var wasHidden = ProgressHint.Visibility != Visibility.Visible;
+        if (wasHidden)
+        {
+            ProgressHint.Opacity = 0;
+            ProgressHint.Visibility = Visibility.Visible;
         }
 
         // 量一次气泡的尺寸才能把它摆准(居中于滑块、且不超出轨道两端)。
@@ -214,7 +274,8 @@ public partial class PlayerWindow : FluentWindow
         Canvas.SetTop(ProgressHint, y);
 
         // 不做淡入: 拖动时气泡每帧都在动, 动画只会让位置与透明度不同步, 反而晃眼。
-        ProgressHint.Visibility = Visibility.Visible;
+        // 上一帧若因 wasHidden 被压成 0, 这里同一帧恢复, 不会看到闪烁。
+        ProgressHint.Opacity = 1;
     }
 
     /// <summary>隐藏"进度条时间气泡"(松手 / 鼠标离开 / 换片 / 关闭时调用)。</summary>
@@ -225,6 +286,25 @@ public partial class PlayerWindow : FluentWindow
         //   恰好滑出了轨道边界"这条交叉路径 —— 拖动未结束气泡必须留着。
         if (_isSeeking) return;
         ProgressHint.Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>
+    /// 时长刚变为有效(视频加载完成)时, 若指针正压在进度条上, 立刻按**真实时长**重画气泡+缩略图。
+    ///
+    /// ★ 治的病:"刚点开视频、还在缓冲时就把光标移到进度条" —— 那时 <c>_mp.Length</c> 还是 0,
+    ///   <see cref="UpdateProgressDragHint"/> 会早退, 悬停等于没发生; 视频加载完成后如果用户不再动鼠标,
+    ///   气泡要么不出现、要么停在旧时长上, 缩略图也没有机会补画 —— 表现为"时间气泡有了、缩略图没有"。
+    ///   在 <see cref="OnLengthChanged"/> 里补这一下: 加载完成那一刻主动按指针位置重算, 图也就跟着出来。
+    /// </summary>
+    private void RefreshProgressHintAtPointerIfHovering()
+    {
+        if (_closing || ProgressSlider == null) return;
+        if (!ProgressSlider.IsMouseOver) return;
+        var (offset, usable) = TrackMetrics();
+        if (usable <= 0) return;
+        var p = System.Windows.Input.Mouse.GetPosition(ProgressSlider);
+        var ratio = Math.Clamp((p.X - offset) / usable, 0, 1);
+        UpdateProgressDragHint(ratio * 1000);
     }
 
     // ------------------------------------------------------------ 进度条悬停提示(2026-11-07)
@@ -479,6 +559,14 @@ public partial class PlayerWindow : FluentWindow
             return;
         }
 
+        // ★★ 播完页可见时滚轮属于页面(推荐网格放不下要能竖滚), 不是调音量。
+        //   放行(不设 Handled)让页内 ScrollViewer 接住 —— 与"弹层开着"同一条处理。
+        if (_endPageVisible)
+        {
+            _wheelAccum = 0;
+            return;
+        }
+
         // 反向滚动时先清掉上次攒的余量, 否则要先"抵消"掉才动
         if (Math.Sign(e.Delta) != Math.Sign(_wheelAccum)) _wheelAccum = 0;
         _wheelAccum += e.Delta;
@@ -643,6 +731,10 @@ public partial class PlayerWindow : FluentWindow
         if (Math.Abs(next - _fastForwardTarget) > 0.001f)
         {
             _fastForwardTarget = next;
+            // ★ 2026-11-28(issue #131): 切档**当场**写回配置(内存 + 异步落盘)。
+            //   不放在 StopFastForward 收尾里写: 关窗/换片/失焦这些路径可能根本不走完整收尾,
+            //   用户"切到 3x 然后 Alt+Tab"就会白切一次。Save 是异步合并写, 滚轮连切三档也只落一次。
+            Svc.Settings.SetFastForwardRate(next);
             // 与 StartFastForward 同序: 先让弹幕时钟按新倍速落定, 再真正 SetRate
             SyncDanmakuClockRate(next);
             try { _mp.SetRate(next); } catch { /* 播放器可能刚好失效 */ }
@@ -674,9 +766,15 @@ public partial class PlayerWindow : FluentWindow
         if (text == null) return;
         var active = Math.Abs(_fastForwardTarget - rate) <= 0.001f;
 
-        text.FontSize = active ? 14 : 10;
+        // ★ 字号/行高按全局字号倍率换算(2026-12-05), 但**不用 DynamicResource**:
+        //   这两个属性每次切档都会被这里整份覆盖, 资源引用会被局部值永久压掉。
+        //   这里只取"当前倍率下的数值", 所以用 UiTextScale.Scale 而不是 BindFontSize。
+        //   ★ 为什么这个 HUD 也要跟着缩放: 它是长按快进的提示, 与旁边那些浮层(音量/倍速)
+        //     属于同一套视觉语言; 只缩界面文字而让 HUD 停在 10px, 在 130% 档会显得突兀。
+        var pct = Helpers.UiTextScale.Percent;
+        text.FontSize = Helpers.UiTextScale.Scale(active ? 14 : 10, pct);
         text.FontWeight = active ? FontWeights.Bold : FontWeights.Normal;
-        text.LineHeight = active ? 17 : 12;
+        text.LineHeight = Helpers.UiTextScale.Scale(active ? 17 : 12, pct);
 
         var target = active ? 1.0 : 0.35;
         if (!animate)
@@ -1294,7 +1392,7 @@ public partial class PlayerWindow : FluentWindow
         try
         {
             ShowLoading("正在切换清晰度…");
-            var (ok, err, url, actualQn, qualities) =
+            var (ok, err, url, actualQn, qualities, urls) =
                 await Svc.Api.GetLivePlayUrlAsync(_liveRoomId, qn);
             if (_closing || !_isLive) return;
 
@@ -1312,6 +1410,9 @@ public partial class PlayerWindow : FluentWindow
 
             _lastPlayUrl = url;
             _lastAudioUrl = null;
+            // 换档 = 换了一批候选线路, 轮换游标跟着归零。
+            _liveUrlCandidates = urls;
+            _liveUrlIndex = 0;
 
             // 新 input 的媒体时间从 0 开始: 在飞的弹幕时间轴对不上, 清掉(右侧聊天列表保留)。
             ResetLiveDanmakuLayer();

@@ -2,7 +2,40 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:controls="clr-namespace:BiliDesk.Views.Controls"
+             xmlns:helpers="clr-namespace:BiliDesk.Helpers"
              Background="{DynamicResource AppBackgroundBrush}">
+    <UserControl.Resources>
+        <!--
+            已下载卡片(2026-12-04 改版): 从"图标 + 文字行"换成 B 站式的"封面 + 标题 + 元信息"。
+            ★ 封面用 16:9 圆角, 右下角叠时长角标; 没有封面的旧文件显示占位图标, 不发网络请求。
+            ★ 悬停只改边框色, 不做位移动画 —— 列表里几十行同时动会显得吵。
+        -->
+        <Style x:Key="CacheRowStyle" TargetType="Border">
+            <Setter Property="Background" Value="{DynamicResource CardBackgroundBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource CardBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="10" />
+            <Setter Property="Padding" Value="10" />
+            <Setter Property="Margin" Value="0,0,0,10" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="BorderBrush" Value="{DynamicResource AccentBorderFillBrush}" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- 正在下载卡片: 底色比已下载的浅一档, 视觉上"还没落定" -->
+        <Style x:Key="ActiveRowStyle" TargetType="Border">
+            <Setter Property="Background" Value="{DynamicResource ControlFillDefaultBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource CardBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="10" />
+            <Setter Property="Padding" Value="10" />
+            <Setter Property="Margin" Value="0,0,0,10" />
+        </Style>
+    </UserControl.Resources>
+
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
@@ -10,42 +43,26 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <!-- 返回 + 标题 + 操作。
-             这一页不在左侧导航栏上(入口在首页右上角工具列), 所以必须自带一个明确的返回入口。 -->
-        <!--
-                    右上角的窗口按钮(最小化/最大化/关闭)浮在内容区之上、占 y=4~36。
-                    头部因此撑到 62 高: 标题贴顶(和左侧 logo 同一水平线), 右侧操作按钮
-                    贴底 —— 它们的顶边落在 44, 正好让开窗口按钮, 谁也不压谁。
-                -->
-        <Grid Grid.Row="0" Margin="36,20,36,0" MinHeight="62">
-            <!-- VerticalAlignment="Top" 不能省(和消息页同一个坑): 这一行被 MinHeight=62 撑高,
+        <!-- 返回 + 标题 + 摘要。
+             这一页不在左侧导航栏上(入口在「我的」页), 所以必须自带一个明确的返回入口;
+             2026-11-27 起返回/刷新/打开文件夹都收进**右下角浮动工具列**, 头部只留标题。
+             (操作按钮搬走后头部不再需要为躲开窗口按钮而撑到 62 高, 收到 40。) -->
+        <Grid Grid.Row="0" Margin="36,20,36,0" MinHeight="40">
+            <!-- VerticalAlignment="Top" 不能省(和消息页同一个坑): 这一行被 MinHeight 撑高,
                  若让它拉伸, 标题与后面那句"摘要"小字(VerticalAlignment=Bottom)会被拉开 30 多像素。 -->
             <StackPanel Orientation="Horizontal" VerticalAlignment="Top">
-                <!-- 旧的左上角"返回首页"按钮已删(2026-09-26): 返回入口统一收在右上角刷新左边 -->
+                <!-- 旧的左上角"返回首页"按钮已删(2026-09-26): 返回入口统一收在右下角工具列 -->
                 <TextBlock Text="&#xE896;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
                            FontSize="20" VerticalAlignment="Center"
                            Foreground="{DynamicResource AccentTextBrush}" />
                 <TextBlock Text="离线缓存" Style="{StaticResource PageTitleStyle}" Margin="10,0,0,0" />
                 <TextBlock Text="{Binding Summary}" VerticalAlignment="Bottom" Margin="6,0,0,6"
-                           Foreground="{DynamicResource TextTertiaryBrush}" FontSize="14" />
-            </StackPanel>
-            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Bottom">
-                <Button Content="打开文件夹" Style="{StaticResource SubtleButtonStyle}"
-                        Command="{Binding OpenFolderCommand}" Padding="14,6" FontSize="12" />
-                <!-- 返回「我的」页(2026-09-26): 历史/收藏/缓存的入口都在「我的」页, 统一给一条回去的路 -->
-                <Button Style="{StaticResource IconButtonStyle}" Margin="8,0,0,0"
-                        Click="OnBackToMineClick" ToolTip="返回「我的」">
-                    <TextBlock Text="&#xE72B;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="15" />
-                </Button>
-                <Button Style="{StaticResource IconButtonStyle}" Margin="8,0,0,0"
-                        Command="{Binding RefreshCommand}" ToolTip="刷新（F5）">
-                    <TextBlock Text="&#xE72C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="15" />
-                </Button>
+                           Foreground="{DynamicResource TextTertiaryBrush}" FontSize="{DynamicResource Fs140}" />
             </StackPanel>
         </Grid>
 
         <!-- 目录路径提示: 明确"离线缓存"就是下载目录里的这些文件, 不做第二份私有缓存 -->
-        <TextBlock Grid.Row="1" Margin="36,8,36,0" FontSize="12" TextWrapping="Wrap"
+        <TextBlock Grid.Row="1" Margin="36,8,36,0" FontSize="{DynamicResource Fs120}" TextWrapping="Wrap" LineHeight="{DynamicResource Lh190}"
                    Foreground="{DynamicResource TextTertiaryBrush}"
                    Text="{Binding CacheDirectory, StringFormat=缓存位置: {0}}" />
 
@@ -63,8 +80,8 @@
             <!-- 空状态 / 错误 -->
             <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="460"
                         Visibility="{Binding Error, Converter={StaticResource StrToVis}}">
-                <TextBlock Text="{Binding Error}" TextWrapping="Wrap" TextAlignment="Center"
-                           Foreground="{DynamicResource TextSecondaryBrush}" FontSize="13" />
+                <TextBlock Text="{Binding Error}" TextWrapping="Wrap" LineHeight="{DynamicResource Lh200}" TextAlignment="Center"
+                           Foreground="{DynamicResource TextSecondaryBrush}" FontSize="{DynamicResource Fs130}" />
                 <Button Content="重试" Style="{StaticResource AccentButtonStyle}"
                         HorizontalAlignment="Center" Margin="0,16,0,0" Padding="24,7"
                         Command="{Binding RefreshCommand}" />
@@ -75,20 +92,126 @@
                  挂在 ScrollViewer 上会把滚动条一起往里推(这里是 36px), 于是各页滚动条
                  有的贴窗口右缘、有的内缩 —— 就是用户报的"长度不一"。
                  按全应用约定: 滚动条贴滚动区右缘, 留白一律交给内容。 -->
-            <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,4,0,0"
+            <ScrollViewer x:Name="PageScroll" VerticalScrollBarVisibility="Auto" Margin="0,4,0,0"
+                          ScrollChanged="OnScrollChanged"
                           Visibility="{Binding Error, Converter={StaticResource InvStrToVis}}">
-                <StackPanel Margin="36,0,36,24">
-                    <!-- 空状态: 没有任何缓存文件时才显示 -->
+                <StackPanel Margin="36,0,36,220">
+
+                    <!-- ============ 正在下载(2026-12-04) ============
+                         数据来自 DownloadProgressService, 每一条都能「中断下载」。
+                         没有任务时整块 Collapsed, 不占位、不留空白。 -->
+                    <StackPanel Visibility="{Binding HasActiveDownloads, Converter={StaticResource BoolToVis}}"
+                                Margin="0,0,0,6">
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                            <TextBlock Text="正在下载" FontSize="{DynamicResource Fs140}" FontWeight="SemiBold"
+                                       VerticalAlignment="Center" />
+                            <TextBlock Text="{Binding ActiveSummary}" FontSize="{DynamicResource Fs120}" Margin="8,0,0,0"
+                                       VerticalAlignment="Center"
+                                       Foreground="{DynamicResource TextTertiaryBrush}" />
+                        </StackPanel>
+
+                        <ItemsControl ItemsSource="{Binding ActiveDownloads}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Border Style="{StaticResource ActiveRowStyle}">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+
+                                            <!-- 封面(16:9 小图); 没有封面时露出占位底 + 图标 -->
+                                            <Border Grid.Column="0" Width="96" Height="54" CornerRadius="8"
+                                                    ClipToBounds="True"
+                                                    Background="{DynamicResource PlaceholderBrush}">
+                                                <Grid>
+                                                    <Border CornerRadius="8"
+                                                            helpers:Cover.Source="{Binding Cover}" />
+                                                    <TextBlock Text="&#xE896;"
+                                                               FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                                               FontSize="18" HorizontalAlignment="Center"
+                                                               VerticalAlignment="Center"
+                                                               Foreground="{DynamicResource TextTertiaryBrush}"
+                                                               Visibility="{Binding Cover, Converter={StaticResource InvStrToVis}}" />
+                                                </Grid>
+                                            </Border>
+
+                                            <StackPanel Grid.Column="1" Margin="12,0,12,0" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding Title}" FontSize="{DynamicResource Fs135}"
+                                                           FontWeight="SemiBold"
+                                                           TextTrimming="CharacterEllipsis"
+                                                           ToolTip="{Binding Title}" />
+
+                                                <!-- 进度条: 用 ScaleX 缩放填充条(不参与布局, 不需要比例→宽度转换器) -->
+                                                <Grid Height="4" Margin="0,8,0,0">
+                                                    <Rectangle Fill="{DynamicResource ControlFillPressedBrush}"
+                                                               RadiusX="2" RadiusY="2" />
+                                                    <Rectangle Fill="{DynamicResource AccentBrush}"
+                                                               RadiusX="2" RadiusY="2"
+                                                               RenderTransformOrigin="0,0.5">
+                                                        <Rectangle.RenderTransform>
+                                                            <ScaleTransform ScaleX="{Binding ProgressRatio}" />
+                                                        </Rectangle.RenderTransform>
+                                                    </Rectangle>
+                                                </Grid>
+
+                                                <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                                                    <TextBlock Text="{Binding StatusText}" FontSize="{DynamicResource Fs115}"
+                                                               Foreground="{DynamicResource AccentTextBrush}" />
+                                                    <TextBlock Text=" · " FontSize="{DynamicResource Fs115}"
+                                                               Foreground="{DynamicResource TextTertiaryBrush}" />
+                                                    <TextBlock Text="{Binding PercentText}" FontSize="{DynamicResource Fs115}"
+                                                               Foreground="{DynamicResource TextSecondaryBrush}" />
+                                                    <TextBlock Text=" · " FontSize="{DynamicResource Fs115}"
+                                                               Foreground="{DynamicResource TextTertiaryBrush}" />
+                                                    <TextBlock Text="{Binding BytesText}" FontSize="{DynamicResource Fs115}"
+                                                               Foreground="{DynamicResource TextTertiaryBrush}" />
+                                                </StackPanel>
+                                            </StackPanel>
+
+                                            <!-- 中断下载: 明确的危险色文字按钮, 点击前会再确认一次 -->
+                                            <Button Grid.Column="2" Style="{StaticResource SubtleButtonStyle}"
+                                                    Padding="14,6" VerticalAlignment="Center"
+                                                    Foreground="{DynamicResource DangerTextBrush}"
+                                                    ToolTip="中断这个下载并删除已下载的部分"
+                                                    IsEnabled="{Binding CanCancel}"
+                                                    Click="OnCancelDownloadClick">
+                                                <TextBlock>
+                                                    <TextBlock.Style>
+                                                        <Style TargetType="TextBlock">
+                                                            <Setter Property="Text" Value="中断下载" />
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding IsCancelling}" Value="True">
+                                                                    <Setter Property="Text" Value="正在中断…" />
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </TextBlock.Style>
+                                                </TextBlock>
+                                            </Button>
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
+
+                    <!-- 已下载小标题: 只有同时存在"正在下载"和已完成文件时才显示, 起分隔作用 -->
+                    <TextBlock Text="已下载" FontSize="{DynamicResource Fs140}" FontWeight="SemiBold" Margin="0,4,0,10"
+                               Visibility="{Binding ShowCompletedHeader, Converter={StaticResource BoolToVis}}" />
+
+                    <!-- 空状态: 没有任何缓存文件、也没有正在下载的任务时才显示 -->
                     <StackPanel Margin="0,40,0,0" HorizontalAlignment="Center"
                                 Visibility="{Binding ShowEmpty, Converter={StaticResource BoolToVis}}">
                         <TextBlock Text="&#xE896;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
                                    FontSize="44" Foreground="{DynamicResource TextTertiaryBrush}"
                                    HorizontalAlignment="Center" />
-                        <TextBlock Text="还没有离线缓存" Margin="0,14,0,0" FontSize="13"
+                        <TextBlock Text="还没有离线缓存" Margin="0,14,0,0" FontSize="{DynamicResource Fs130}"
                                    Foreground="{DynamicResource TextSecondaryBrush}"
                                    HorizontalAlignment="Center" />
                         <TextBlock Text="在任意视频卡片上点右键 → 「下载视频到本地」, 下完就能在这里离线播放"
-                                   Margin="0,8,0,0" FontSize="12" MaxWidth="420" TextWrapping="Wrap"
+                                   Margin="0,8,0,0" FontSize="{DynamicResource Fs120}" MaxWidth="420" TextWrapping="Wrap" LineHeight="{DynamicResource Lh190}"
                                    TextAlignment="Center"
                                    Foreground="{DynamicResource TextTertiaryBrush}" />
                     </StackPanel>
@@ -96,10 +219,7 @@
                     <ItemsControl ItemsSource="{Binding Items}">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
-                                <Border Background="{DynamicResource CardBackgroundBrush}"
-                                        BorderBrush="{DynamicResource CardBorderBrush}" BorderThickness="1"
-                                        CornerRadius="10" Padding="12,10" Margin="0,0,0,10"
-                                        Cursor="Hand" MouseLeftButtonUp="OnRowClick">
+                                <Border Style="{StaticResource CacheRowStyle}" MouseLeftButtonUp="OnRowClick">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="Auto" />
@@ -107,18 +227,36 @@
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
 
-                                        <Border Grid.Column="0" Width="38" Height="38" CornerRadius="10"
-                                                Background="{DynamicResource AccentSoftFillBrush}">
-                                            <TextBlock Text="&#xE768;"
-                                                       FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
-                                                       FontSize="16"
-                                                       Foreground="{DynamicResource AccentTextBrush}"
-                                                       HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <!-- 封面 16:9 + 右下角时长角标 -->
+                                        <Border Grid.Column="0" Width="112" Height="63" CornerRadius="8"
+                                                ClipToBounds="True"
+                                                Background="{DynamicResource PlaceholderBrush}">
+                                            <Grid>
+                                                <Border CornerRadius="8"
+                                                        helpers:Cover.Source="{Binding Cover}" />
+                                                <TextBlock Text="&#xE768;"
+                                                           FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                                           FontSize="18" HorizontalAlignment="Center"
+                                                           VerticalAlignment="Center"
+                                                           Foreground="{DynamicResource TextTertiaryBrush}"
+                                                           Visibility="{Binding Cover, Converter={StaticResource InvStrToVis}}" />
+
+                                                <!-- 时长: 纯白文字 + 底部渐变压底(与视频卡片同一套观感) -->
+                                                <Border VerticalAlignment="Bottom" Height="26"
+                                                        CornerRadius="0,0,8,8" IsHitTestVisible="False"
+                                                        Background="{StaticResource CoverBottomScrimBrush}" />
+                                                <TextBlock Text="{Binding DurationText}"
+                                                           Style="{StaticResource CoverStatTextStyle}"
+                                                           HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                                                           Margin="0,0,6,3"
+                                                           Visibility="{Binding DurationText, Converter={StaticResource StrToVis}}" />
+                                            </Grid>
                                         </Border>
 
                                         <StackPanel Grid.Column="1" Margin="12,0,0,0" VerticalAlignment="Center">
-                                            <TextBlock Text="{Binding Name}" FontSize="14" FontWeight="SemiBold"
-                                                       TextTrimming="CharacterEllipsis" />
+                                            <TextBlock Text="{Binding Title}" FontSize="{DynamicResource Fs140}" FontWeight="SemiBold"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       ToolTip="{Binding Name}" />
                                             <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
                                                 <TextBlock Text="{Binding SizeText}"
                                                            Style="{StaticResource MetaTextStyle}" />
@@ -126,6 +264,14 @@
                                                            Margin="4,0" />
                                                 <TextBlock Text="{Binding TimeText}"
                                                            Style="{StaticResource MetaTextStyle}" />
+
+                                                <!-- 清晰度小标签: 只有记录里有才显示 -->
+                                                <Border Margin="8,0,0,0" Padding="6,1" CornerRadius="4"
+                                                        Background="{DynamicResource AccentSoftFillBrush}"
+                                                        Visibility="{Binding QualityText, Converter={StaticResource StrToVis}}">
+                                                    <TextBlock Text="{Binding QualityText}" FontSize="{DynamicResource Fs105}"
+                                                               Foreground="{DynamicResource AccentTextBrush}" />
+                                                </Border>
                                             </StackPanel>
                                         </StackPanel>
 
@@ -159,5 +305,43 @@
                 </StackPanel>
             </ScrollViewer>
         </Grid>
+
+        <!-- ============ 右下角浮动工具列(2026-11-27) ============
+             用户要求"订阅和下载界面右上角的按钮做进右下角的工具列"。
+             与历史/收藏/稍后再看/首页同一套: FloatingIconButtonStyle 三种状态都不透明,
+             浮在列表上不会糊进底色; 外面不加底板, 投影在样式模板里。
+             ★ Panel.ZIndex 浮在内容之上、不占独立列 —— 占列会把滚动条挤到按钮左边。
+                右边留 16 正好避让滚动条; 列表底部留了 220px(播放页入口也亮着时 4 颗按钮
+                约占 214px), 最后一行不会被压住。 -->
+        <StackPanel x:Name="ToolBar" Grid.Row="0" Grid.RowSpan="3" Panel.ZIndex="20"
+                    HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                    Margin="0,0,16,20">
+
+            <!-- 播放页快捷入口: 放在最上面, 出现/收起不会推动下面按钮 -->
+            <controls:PlayerFab Margin="0,0,0,6" />
+
+            <!-- 顶部 = 刷新 / 下滑 = 回到顶部(见 OnTopRefreshClick) -->
+            <controls:TopRefreshButton x:Name="BtnTopRefresh" Click="OnTopRefreshClick" />
+
+            <!-- 打开下载目录(原右上角的"打开文件夹") -->
+            <Button Style="{StaticResource FloatingIconButtonStyle}" Margin="0,6,0,0"
+                    Command="{Binding OpenFolderCommand}" ToolTip="打开文件夹">
+                <Path Data="{StaticResource FolderIconGeometry}"
+                      Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                      StrokeThickness="1.6" StrokeLineJoin="Round"
+                      StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                      Width="18" Height="18" Stretch="Uniform" />
+            </Button>
+
+            <!-- 返回「我的」页: 历史/收藏/缓存的入口都在「我的」页, 统一给一条回去的路 -->
+            <Button Style="{StaticResource FloatingIconButtonStyle}" Margin="0,6,0,0"
+                    Click="OnBackToMineClick" ToolTip="返回上一级">
+                <Path Data="{StaticResource BackIconGeometry}"
+                      Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                      StrokeThickness="1.6" StrokeLineJoin="Round"
+                      StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                      Width="18" Height="18" Stretch="Uniform" />
+            </Button>
+        </StackPanel>
     </Grid>
 </UserControl>

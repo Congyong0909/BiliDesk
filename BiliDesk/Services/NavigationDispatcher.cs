@@ -1,5 +1,6 @@
 using System;
 using System.Windows;
+using BiliDesk.Helpers;
 using BiliDesk.Utils;
 using BiliDesk.Views;
 using BiliDesk.Views.Pages;
@@ -63,7 +64,7 @@ public class NavigationDispatcher
     public void OpenWebViewWindow(string url, string? title = null)
     {
         if (string.IsNullOrEmpty(url)) return;
-        Application.Current.Dispatcher.Invoke(() =>
+        UiThread.Run(() =>
         {
             var win = new BrowserWindow(url, title ?? url);
             win.Owner = _owner;
@@ -81,16 +82,30 @@ public class NavigationDispatcher
     public void OpenUserSpace(string uid)
     {
         if (!long.TryParse(uid, out var mid) || mid <= 0) return;
-        Application.Current.Dispatcher.Invoke(() =>
+        UiThread.Run(() =>
         {
-            var page = new UserSpacePage(mid);
+            // ★ 2026-12-09: 入口先收一次正文链接留下的捕获。即使下面因为
+            //   "已经在看同一个主页"而直接返回, 也必须清 —— 否则第一次点击后
+            //   捕获会一直留着, 后续点击全被重定向回 @链接。
+            MouseCaptureGuard.ReleaseFromRichTextLinks();
 
             var main = SvcWindow.Main;
             if (main != null && main.IsLoaded)
             {
-                main.ShowEmbeddedPage(page, "UP 主主页");
+                // ★ 2026-12-09: 已经在看这个 UP 的主页时不再叠一层同样的页面。
+                //   重复点击 @提及 / 头像若每次都 new 一个页面压栈, 用户点「返回」只是
+                //   回到另一份一样的主页, 看起来像"返回按钮失灵, 连点几下才退出去"。
+                if (main.IsShowingUserSpace(mid))
+                {
+                    if (!main.IsActive) main.Activate();
+                    return;
+                }
+
+                main.ShowEmbeddedPage(new UserSpacePage(mid), "UP 主主页");
                 return;
             }
+
+            var page = new UserSpacePage(mid);
 
             var host = new Window
             {
@@ -115,7 +130,7 @@ public class NavigationDispatcher
     public void OpenSpaceCollection(BiliDesk.Models.SpaceCollectionItem item, string upName = "")
     {
         if (item == null || item.Id <= 0) return;
-        Application.Current.Dispatcher.Invoke(() =>
+        UiThread.Run(() =>
         {
             var page = new SpaceCollectionPage(item, upName);
 
@@ -142,7 +157,7 @@ public class NavigationDispatcher
     /// <summary>打开搜索结果(原生 WPF Window 承载)</summary>
     public void OpenSearch(string? keyword)
     {
-        Application.Current.Dispatcher.Invoke(() =>
+        UiThread.Run(() =>
         {
             var vm = new ViewModels.SearchViewModel();
             var page = new SearchPage { DataContext = vm };
@@ -183,7 +198,7 @@ public class NavigationDispatcher
                                string? title = null)
     {
         if (mid <= 0) return;
-        Application.Current.Dispatcher.Invoke(() =>
+        UiThread.Run(() =>
         {
             var page = new UserCenterPage(mid, name, face, isSelf, tab);
 
@@ -219,7 +234,7 @@ public class NavigationDispatcher
     public void OpenBangumi(BiliDesk.Models.BangumiItem item)
     {
         if (item == null || item.SeasonId <= 0) return;
-        Application.Current.Dispatcher.Invoke(() =>
+        UiThread.Run(() =>
         {
             var page = new BangumiPage(item);
 

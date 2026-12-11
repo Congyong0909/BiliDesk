@@ -2,7 +2,7 @@
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                     xmlns:controls="clr-namespace:BiliDesk.Views.Controls">
     <!--
-        设置页四个 Tab 的内容模板(2026-10-03 重做)。
+        设置页五个 Tab 的内容模板(2026-10-03 重做; 2026-11-28 新增「快捷键」)。
         由 SettingsPage.xaml 的 ContentControl 按 TabIndex 切换。
 
         行的写法约定(全部页面保持一致):
@@ -13,14 +13,11 @@
 
         与旧版(单页长列表)的对应关系:
           通用:   颜色模式 / 主题色 / 关闭时最小化到托盘 / 立即收进托盘
-          播放:   跳过赞助片段 / 画质 / 缓冲 / 网络线路 / 弹幕(显示与过滤 / 外观)
+          播放:   画质 / 缓冲 / 网络线路 / 弹幕(显示与过滤 / 外观)
           数据管理: 账户 / 封面图片缓存 / 短视频下载缓存
           关于:   软件信息 / 自动检查更新 / 检查更新 / 版本号 / 开源与反馈 / 声明
 
         ★ 2026-11-05 排版重整(播放页):
-          · 「跳过赞助片段」从**最下面提到最上面** —— 它是整个播放页唯一一个用户会主动
-            去开的功能, 且默认关; 放在最底下等于要一路滚到底才看得见, 常常就此错过。
-          · 区块顺序改为: 跳过赞助片段 → 播放 → 弹幕。
           · 卡片内按"组"分组, 组间用 SettingsGroupHeaderStyle 的分组标题隔开
             (播放页: 画质 / 音质 / 播放进度 / 播放页 / 缓冲 / 网络线路;
              弹幕页: 显示与过滤 / 外观)。
@@ -31,17 +28,71 @@
           · 删掉了「按类型过滤」后面那条**重复的分隔线**(原来连着两条)。
     -->
 
-    <!-- 区块标题: 竖条 + 加粗文字。四个模板都用 -->
+    <!-- 区块标题: 竖条 + 加粗文字。五个模板都用 -->
     <DataTemplate x:Key="SectionHeaderTemplate">
         <StackPanel Style="{StaticResource SettingsSectionHeaderStyle}">
             <Border Width="3.5" Height="15" CornerRadius="2"
                     Background="{DynamicResource AccentBrush}"
                     VerticalAlignment="Center" />
-            <TextBlock Text="{Binding}" FontSize="14" FontWeight="Bold"
+            <TextBlock Text="{Binding}" FontSize="{DynamicResource Fs140}" FontWeight="Bold"
                        Margin="8,0,0,0" VerticalAlignment="Center"
                        Foreground="{DynamicResource TextPrimaryBrush}" />
         </StackPanel>
     </DataTemplate>
+
+    <!-- 快捷键录制框(2026-11-28): 常态是带边框的按键键帽, 录制中变成强调色边框 + 提示文字。
+         ★ 为什么模板写成本地资源而不是进 Themes/Styles.xaml: 只有设置页用得到;
+           控件本身在 Views/Controls/ShortcutBox.cs, 录制逻辑与样式各自独立维护。 -->
+    <Style x:Key="ShortcutBoxStyle" TargetType="{x:Type controls:ShortcutBox}">
+        <Setter Property="MinWidth" Value="118" />
+        <Setter Property="Padding" Value="12,6" />
+        <Setter Property="FontSize" Value="{DynamicResource Fs125}" />
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+        <Setter Property="Background" Value="{DynamicResource InputBackgroundBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource InputBorderBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type controls:ShortcutBox}">
+                    <Border x:Name="Bd" CornerRadius="7"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                                          TextElement.Foreground="{TemplateBinding Foreground}">
+                            <!-- 全局隐式 TextBlock 样式带 Foreground setter, 会吃掉这里下去的前景色
+                                 (录制态的强调色就看不出来了)。与 SettingsTabStyle 同一段补丁。 -->
+                            <ContentPresenter.Resources>
+                                <Style TargetType="TextBlock" BasedOn="{x:Null}">
+                                    <Setter Property="Foreground"
+                                            Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=controls:ShortcutBox}}" />
+                                    <Setter Property="TextOptions.TextFormattingMode" Value="Ideal" />
+                                </Style>
+                            </ContentPresenter.Resources>
+                        </ContentPresenter>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bd" Property="Background"
+                                    Value="{DynamicResource ControlFillHoverBrush}" />
+                        </Trigger>
+                        <Trigger Property="IsCapturing" Value="True">
+                            <Setter TargetName="Bd" Property="BorderBrush"
+                                    Value="{DynamicResource AccentBrush}" />
+                            <Setter Property="Foreground"
+                                    Value="{DynamicResource AccentTextBrush}" />
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.5" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
 
     <!-- 行标题+描述的公共 StackPanel 写法, 只是为了少重复; 控件列各处不同 -->
     <!-- ==================== 通用 ==================== -->
@@ -162,7 +213,7 @@
 
                     <!-- 界面字体(2026-11-14 新增): 全局文字字体, 弹幕跟随同一字体, 图标不受影响。
                          ★ 下拉每一项用该项自己的字体渲染(所见即所得); 系统字体列表懒加载
-                           (打开设置页才枚举, 见 Helpers.UiFont.SystemFonts), 不拖启动。
+                           (展开这个下拉才枚举, 见 SettingsViewModel.EnsureAllFontOptions), 不拖启动。
                          ★ 导入的字体文件复制到数据目录(fonts), 不依赖原文件位置、无需安装到系统;
                            存储语义/生命周期见 Helpers.UiFont 类注释。
                          ★ 排版与「主题色」同款竖排: 标题 + 说明 + 一排控件(下拉/导入/恢复默认)。 -->
@@ -173,6 +224,7 @@
                         <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
                             <ComboBox Style="{StaticResource SettingsComboStyle}"
                                       Width="240" VerticalAlignment="Center"
+                                      x:Name="FontCombo"
                                       ItemsSource="{Binding FontOptions}"
                                       SelectedItem="{Binding FontSelected, Mode=TwoWay}"
                                       VirtualizingStackPanel.IsVirtualizing="True"
@@ -194,6 +246,94 @@
                     </StackPanel>
                     <Border Style="{StaticResource SettingsRowDivider}" />
 
+                    <!-- 字号(2026-12-05 新增): 只放大文字, 控件/间距/图片不动。
+                         ★ 与下面「交互」里的「软件缩放」是**两件事**, 说明文案必须写清区别
+                           (软件缩放 = 整窗按比例放大, 一屏条目数会变少; 这个只动字)。
+                         ★ 为什么用分段按钮而不是滑杆: 五档够用, 且"大 / 更大 / 超大"比
+                           "112%" 好理解得多; 点一下立刻生效(改字典里的几个 Double, 不重排整棵树),
+                           所以**不需要**软件缩放那套"拖动只预览、松手才提交"。
+                         ★ 档位与倍率的对应只在 Helpers.UiTextScale.Presets 定义一次,
+                           这里每个 RadioButton 的 IsChecked 绑一个 bool 属性(见 VM)。
+                         ★ 图标字体不参与缩放 —— 那批字形按方块尺寸设计, 放大会顶出容器。 -->
+                    <StackPanel Style="{StaticResource SettingsRowStyle}">
+                        <TextBlock Text="字体大小" Style="{StaticResource SettingsRowTitleStyle}" />
+                        <TextBlock Text="{Binding TextScaleText}"
+                                   Style="{StaticResource SettingsRowDescStyle}" />
+                        <Border HorizontalAlignment="Left" Background="{DynamicResource InputBackgroundBrush}"
+                                CornerRadius="9" Padding="3" Margin="0,12,0,0">
+                            <StackPanel Orientation="Horizontal">
+                                <RadioButton GroupName="TextScaleGroup" Style="{StaticResource SegmentRadioStyle}"
+                                             Content="紧凑 90%"
+                                             IsChecked="{Binding IsTextScale90, Mode=TwoWay}" />
+                                <RadioButton GroupName="TextScaleGroup" Style="{StaticResource SegmentRadioStyle}"
+                                             Content="标准 100%" Margin="6,0,0,0"
+                                             IsChecked="{Binding IsTextScale100, Mode=TwoWay}" />
+                                <RadioButton GroupName="TextScaleGroup" Style="{StaticResource SegmentRadioStyle}"
+                                             Content="大 110%" Margin="6,0,0,0"
+                                             IsChecked="{Binding IsTextScale110, Mode=TwoWay}" />
+                                <RadioButton GroupName="TextScaleGroup" Style="{StaticResource SegmentRadioStyle}"
+                                             Content="更大 120%" Margin="6,0,0,0"
+                                             IsChecked="{Binding IsTextScale120, Mode=TwoWay}" />
+                                <RadioButton GroupName="TextScaleGroup" Style="{StaticResource SegmentRadioStyle}"
+                                             Content="超大 130%" Margin="6,0,0,0"
+                                             IsChecked="{Binding IsTextScale130, Mode=TwoWay}" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                    <Border Style="{StaticResource SettingsRowDivider}" />
+
+                    <!-- 行距(2026-12-05 新增): 只影响**多行**文本(简介/评论/动态正文/消息正文),
+                         单行标签不变 —— 给单行文字加行距只会把容器撑高, 没有收益。
+                         ★ 与字号分开两个设置: 有人只想让字大、不想更松, 反之亦然。
+                         ★★★ 2026-12-05 加实时预览: 用户反馈"切换行距以后没什么变化"。
+                           原因不是设置没生效, 而是**设置页自己没有一段多行正文** —— 那一屏
+                           全是单行标题/按钮, 行距对单行文字本来就没有视觉影响。
+                           现在下面放一段多行示例(行高绑 Lh220 令牌), 切换档位时它立刻变松/变紧,
+                           用户当场就能确认"确实有变化", 不用去评论区翻一条长评论。
+                         ★ 预览用的行高键必须是**已登记**的基准(22 → Lh220), 否则静默失效;
+                           单测 <c>XAML里的行高键都已登记</c> 会核对这一点。 -->
+                    <StackPanel Style="{StaticResource SettingsRowStyle}">
+                        <TextBlock Text="行距" Style="{StaticResource SettingsRowTitleStyle}" />
+                        <TextBlock Text="{Binding LineSpacingText}"
+                                   Style="{StaticResource SettingsRowDescStyle}" />
+                        <Border HorizontalAlignment="Left" Background="{DynamicResource InputBackgroundBrush}"
+                                CornerRadius="9" Padding="3" Margin="0,12,0,0">
+                            <StackPanel Orientation="Horizontal">
+                                <RadioButton GroupName="LineSpacingGroup" Style="{StaticResource SegmentRadioStyle}"
+                                             Content="紧凑 90%"
+                                             IsChecked="{Binding IsLineSpacing90, Mode=TwoWay}" />
+                                <RadioButton GroupName="LineSpacingGroup" Style="{StaticResource SegmentRadioStyle}"
+                                             Content="标准 100%" Margin="6,0,0,0"
+                                             IsChecked="{Binding IsLineSpacing100, Mode=TwoWay}" />
+                                <RadioButton GroupName="LineSpacingGroup" Style="{StaticResource SegmentRadioStyle}"
+                                             Content="宽松 115%" Margin="6,0,0,0"
+                                             IsChecked="{Binding IsLineSpacing115, Mode=TwoWay}" />
+                                <RadioButton GroupName="LineSpacingGroup" Style="{StaticResource SegmentRadioStyle}"
+                                             Content="很宽松 130%" Margin="6,0,0,0"
+                                             IsChecked="{Binding IsLineSpacing130, Mode=TwoWay}" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 实时预览: 三行示例正文。行高与字号都走令牌, 所以它和真实正文
+                             (评论区/简介)的观感一致 —— 这里变松, 那些地方就同样变松。 -->
+                        <Border Margin="0,14,0,0" Padding="14,12" CornerRadius="8"
+                                HorizontalAlignment="Stretch" MaxWidth="520"
+                                Background="{DynamicResource ControlFillDefaultBrush}"
+                                BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1">
+                            <StackPanel>
+                                <TextBlock Text="预览" FontSize="{DynamicResource Fs105}"
+                                           Foreground="{DynamicResource TextTertiaryBrush}"
+                                           Margin="0,0,0,6" />
+                                <TextBlock Text="这一段是行距预览示例文字，用来直观看到每一档的差别。切换上面的档位，这几行会立刻变松或变紧，评论区与简介里的多行正文也是同样的变化。"
+                                           FontSize="{DynamicResource Fs120}"
+                                           LineHeight="{DynamicResource Lh190}"
+                                           TextWrapping="Wrap"
+                                           Foreground="{DynamicResource TextSecondaryBrush}" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                    <Border Style="{StaticResource SettingsRowDivider}" />
+
                     <!-- 窗口背景材质(2026-10-06 合并为四选一):
                          原来"亚克力背景"是个开关、云母/云母Alt 是它下面的子选项 —— 语义是错的
                          (云母根本不是亚克力), 而且"关掉开关就选不了云母"很别扭。
@@ -209,7 +349,7 @@
                             <Border Background="{DynamicResource AccentSoftFillStrongBrush}"
                                     CornerRadius="6" Padding="6,1" Margin="8,0,0,0"
                                     VerticalAlignment="Center">
-                                <TextBlock Text="实验性" FontSize="10.5"
+                                <TextBlock Text="实验性" FontSize="{DynamicResource Fs105}"
                                            Foreground="{DynamicResource AccentTextStrongBrush}" />
                             </Border>
                         </StackPanel>
@@ -350,7 +490,11 @@
                          ★★ 说明文案必须点明播放器的缩放范围 —— 只有右侧信息栏(含评论区)跟着缩,
                             视频画面与顶栏保持原尺寸。不能连视频区一起缩: LibVLCSharp.WPF 3.8.0 把
                             控制栏/弹幕层放在独立浮层窗口里, 那层不认祖先缩放, 会与视频区错开
-                            195×186px(实测见 .probes/bd-probe-uiscale-player)。不讲清楚用户会当 bug。 -->
+                            195×186px(实测见 .probes/bd-probe-uiscale-player)。不讲清楚用户会当 bug。
+                         ★★★ 2026-11-29: 滑杆绑的是**草稿值 UiScaleDraft**, 拖动只改文字不重排,
+                            松手(DragCompleted)/点轨道/键盘才真正应用 —— 否则整页随缩放重排,
+                            滑块被一路推着跑, 没法微调(事件接线见 SettingsPage.HookUiScaleSlider)。
+                            步进 1% 以便精确定位。 -->
                     <Grid Style="{StaticResource SettingsRowStyle}">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
@@ -358,16 +502,21 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
                             <TextBlock Text="软件缩放" Style="{StaticResource SettingsRowTitleStyle}" />
+                            <!-- ★ 这行文字在拖动中会临时加上「（松开鼠标生效）」后缀。为保证拖动时
+                                 行高不因多几个字换行而变(那会把右侧滑杆上下推、又破坏精度), 这里
+                                 局部固定 NoWrap 并省略号收尾 —— 值在前半段, 不影响阅读。 -->
                             <TextBlock Text="{Binding UiScaleText}"
+                                       TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
                                        Style="{StaticResource SettingsRowDescStyle}" />
                             <TextBlock Text="放大界面文字与控件；播放器只缩放右侧信息栏"
                                        Style="{StaticResource SettingsRowDescStyle}" />
                         </StackPanel>
-                        <Slider Grid.Column="1" Style="{StaticResource SettingsSliderStyle}"
+                        <Slider x:Name="UiScaleSlider"
+                                Grid.Column="1" Style="{StaticResource SettingsSliderStyle}"
                                 Width="240" VerticalAlignment="Center"
                                 Minimum="{Binding UiScaleMin}" Maximum="{Binding UiScaleMax}"
-                                IsSnapToTickEnabled="True" TickFrequency="5"
-                                Value="{Binding UiScalePercent, Mode=TwoWay}" />
+                                IsSnapToTickEnabled="True" TickFrequency="1"
+                                Value="{Binding UiScaleDraft, Mode=TwoWay}" />
                     </Grid>
 
                     <Border Style="{StaticResource SettingsRowDivider}" />
@@ -435,79 +584,11 @@
     <DataTemplate x:Key="PlaybackTabTemplate">
         <StackPanel>
 
-            <!-- ★★★ 2026-11-05 排版重整: 「跳过赞助片段」提到**最上面**。
-                 理由: 它是整个播放页里唯一一个**用户会主动去开的功能**(其余都是"调参数")，
-                 而且默认关 —— 放在最下面意味着用户要一路滚到底才看得见它, 常常就此错过。
-                 区块顺序改为: 跳过赞助片段 → 播放 → 弹幕。
-                 同一次重整还做了:
-                   · 「播放」区按"画质 / 音质 / 播放进度 / 播放页 / 缓冲 / 网络线路"分组,
-                     每组一个胶囊标题(2026-11-14 前是灰色小字), 不再是十来个同权重行
-                     堆在一张卡里;
-                   · 「弹幕」区的"智能屏蔽"提到"显示弹幕"旁边(都是开关, 归在一起),
-                     外观三项与过滤项分开;
-                   · 删掉了一行重复的分隔线(原来"按类型过滤"后面连着两条)。 -->
-
-            <!-- ============ 跳过赞助片段(置顶) ============ -->
-            <ContentControl ContentTemplate="{StaticResource SectionHeaderTemplate}"
-                            Content="跳过赞助片段" />
-
-            <!-- 数据来自 B 站社区众筹标注(SponsorBlock)。默认关: 开启后每条视频的 BV 号
-                 都会发到第三方服务器, 必须由用户自己选 —— 隐私告知就写在同一张卡里。 -->
-            <Border Style="{StaticResource SettingsCardStyle}">
-                <StackPanel>
-                    <Grid Style="{StaticResource SettingsRowStyle}">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-                        <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                            <TextBlock Text="自动跳过赞助片段" Style="{StaticResource SettingsRowTitleStyle}" />
-                            <TextBlock Text="播到被社区标注的片段时自动跳到片段末尾, 右上角可随时撤回"
-                                       Style="{StaticResource SettingsRowDescStyle}" />
-                        </StackPanel>
-                        <CheckBox Grid.Column="1" Style="{StaticResource SettingsToggleStyle}"
-                                  VerticalAlignment="Center"
-                                  IsChecked="{Binding SponsorBlockEnabled, Mode=TwoWay}" />
-                    </Grid>
-
-                    <Border Style="{StaticResource SettingsRowDivider}" />
-
-                    <!-- 类别多选。总开关关掉时整块置灰(可见但不可点) -->
-                    <StackPanel Style="{StaticResource SettingsRowStyle}" IsEnabled="{Binding SponsorBlockEnabled}">
-                        <TextBlock Text="跳过的类别" Style="{StaticResource SettingsRowTitleStyle}" />
-                        <TextBlock Text="数据来自网友标注的众筹数据库, 没人标注过的视频不会被跳过"
-                                   Style="{StaticResource SettingsRowDescStyle}" />
-                        <ItemsControl ItemsSource="{Binding SponsorCategoryOptions}" Margin="0,10,0,0">
-                            <ItemsControl.ItemsPanel>
-                                <ItemsPanelTemplate>
-                                    <WrapPanel Orientation="Horizontal" />
-                                </ItemsPanelTemplate>
-                            </ItemsControl.ItemsPanel>
-                            <ItemsControl.ItemTemplate>
-                                <DataTemplate>
-                                    <CheckBox Content="{Binding Label}" Style="{StaticResource LabeledCheckBoxStyle}"
-                                              Margin="0,0,18,8" Cursor="Hand"
-                                              IsChecked="{Binding IsChecked, Mode=TwoWay}" />
-                                </DataTemplate>
-                            </ItemsControl.ItemTemplate>
-                        </ItemsControl>
-                        <TextBlock Text="{Binding SponsorBlockSummary}"
-                                   Style="{StaticResource SettingsRowDescStyle}" Margin="0,2,0,0" />
-                    </StackPanel>
-
-                    <Border Style="{StaticResource SettingsRowDivider}" />
-
-                    <StackPanel Style="{StaticResource SettingsRowStyle}">
-                        <TextBlock Text="开启后, 每条播放的视频会把它的 BV 号与分 P 编号发送到第三方标注服务 (bsbsb.top) 用于查询片段; 该请求不含你的账号或登录信息。"
-                                   Style="{StaticResource SettingsRowDescStyle}"
-                                   Foreground="{DynamicResource TextTertiaryBrush}" />
-                        <TextBlock Text="片段由网友标注, 可能标错; 跳过时会提示, 可以随时点「撤回」回到片段开头。"
-                                   Style="{StaticResource SettingsRowDescStyle}" Margin="0,4,0,0"
-                                   Foreground="{DynamicResource TextTertiaryBrush}" />
-                    </StackPanel>
-                </StackPanel>
-            </Border>
-
+            <!-- ★ 2026-11-05 排版重整(2026-12-05 移除「跳过赞助片段」后更新):
+                 「播放」区按"画质 / 音质 / 播放进度 / 播放页 / 缓冲 / 网络线路"分组,
+                 每组一个胶囊标题(2026-11-14 前是灰色小字), 不再是十来个同权重行堆在一张卡里;
+                 「弹幕」区的"智能屏蔽"提到"显示弹幕"旁边(都是开关, 归在一起),
+                 外观三项与过滤项分开; 删掉了一行重复的分隔线(原来"按类型过滤"后面连着两条)。 -->
             <!-- ============ 播放 ============ -->
             <ContentControl ContentTemplate="{StaticResource SectionHeaderTemplate}"
                             Content="播放" />
@@ -687,6 +768,22 @@
                     <Border Style="{StaticResource SettingsGroupDivider}" />
                     <ContentControl Content="播放页" Style="{StaticResource SettingsGroupHeaderStyle}" />
 
+                    <Grid Style="{StaticResource SettingsRowStyle}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                            <TextBlock Text="打开视频时显示评论" Style="{StaticResource SettingsRowTitleStyle}" />
+                            <TextBlock Text="关闭时先显示简介。切换分 P 时保留当前标签。"
+                                       Style="{StaticResource SettingsRowDescStyle}" />
+                        </StackPanel>
+                        <CheckBox Grid.Column="1" Style="{StaticResource SettingsToggleStyle}"
+                                  VerticalAlignment="Center"
+                                  IsChecked="{Binding OpenVideoOnComments, Mode=TwoWay}" />
+                    </Grid>
+                    <Border Style="{StaticResource SettingsRowDivider}" />
+
                     <!-- 显示相关视频: 关闭后播放器不再请求相关视频接口, 信息栏也不显示该区块。
                          ★ 已打开的播放器会立即生效(见 SettingsStore.RelatedVideosChanged)。 -->
                     <Grid Style="{StaticResource SettingsRowStyle}">
@@ -723,6 +820,48 @@
                         <CheckBox Grid.Column="1" Style="{StaticResource SettingsToggleStyle}"
                                   VerticalAlignment="Center"
                                   IsChecked="{Binding AutoPlayNext, Mode=TwoWay}" />
+                    </Grid>
+
+                    <Border Style="{StaticResource SettingsRowDivider}" />
+
+                    <!-- 详情栏展开把手(2026-11-28): 控制播放器右栏左缘那条窄把手的显隐。
+                         ★ 默认开(用户要求): 这是"把详情栏铺满整窗看评论/简介"的入口,
+                           不需要的人可以在里关掉, 右栏就只剩常规的 400 宽。
+                         ★ 关闭只影响**入口**: 已经展开的窗口保持原状, 仍可按 Esc 收回 ——
+                           不这样的话用户会在"展开态 + 把手消失"时找不到出口。
+                         ★ 已打开的播放器会立即生效(见 SettingsStore.InfoExpandGripChanged)。 -->
+                    <Grid Style="{StaticResource SettingsRowStyle}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                            <TextBlock Text="详情栏展开把手" Style="{StaticResource SettingsRowTitleStyle}" />
+                            <TextBlock Text="{Binding ShowInfoExpandGripHint}"
+                                       Style="{StaticResource SettingsRowDescStyle}" />
+                        </StackPanel>
+                        <CheckBox Grid.Column="1" Style="{StaticResource SettingsToggleStyle}"
+                                  VerticalAlignment="Center"
+                                  IsChecked="{Binding ShowInfoExpandGrip, Mode=TwoWay}" />
+                    </Grid>
+
+                    <Border Style="{StaticResource SettingsRowDivider}" />
+
+                    <!-- 点楼中楼直接开卡片(2026-12-04): 默认关, 保持"点楼中楼在右栏展开详情"。
+                         ★ 开启后点预览框直接弹出覆盖播放器的图文卡片(整层楼自动展开)。 -->
+                    <Grid Style="{StaticResource SettingsRowStyle}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                            <TextBlock Text="点楼中楼直接打开详情卡" Style="{StaticResource SettingsRowTitleStyle}" />
+                            <TextBlock Text="{Binding ThreadClickOpensCardHint}"
+                                       Style="{StaticResource SettingsRowDescStyle}" />
+                        </StackPanel>
+                        <CheckBox Grid.Column="1" Style="{StaticResource SettingsToggleStyle}"
+                                  VerticalAlignment="Center"
+                                  IsChecked="{Binding ThreadClickOpensCard, Mode=TwoWay}" />
                     </Grid>
 
                     <!-- ★ 组五: 字幕(2026-11-15)
@@ -1051,7 +1190,7 @@
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="不透明度" FontSize="12.5" Width="66"
+                            <TextBlock Grid.Column="0" Text="不透明度" FontSize="{DynamicResource Fs125}" Width="66"
                                        VerticalAlignment="Center"
                                        Foreground="{DynamicResource TextSecondaryBrush}" />
                             <Slider Grid.Column="1" Style="{StaticResource SettingsSliderStyle}"
@@ -1059,7 +1198,7 @@
                                     Minimum="20" Maximum="100" TickFrequency="5"
                                     IsSnapToTickEnabled="True"
                                     Value="{Binding DanmakuOpacityPercent, Mode=TwoWay}" />
-                            <TextBlock Grid.Column="2" Text="{Binding DanmakuOpacityText}" FontSize="12.5"
+                            <TextBlock Grid.Column="2" Text="{Binding DanmakuOpacityText}" FontSize="{DynamicResource Fs125}"
                                        MinWidth="42" TextAlignment="Right" VerticalAlignment="Center"
                                        Foreground="{DynamicResource TextTertiaryBrush}" />
                         </Grid>
@@ -1071,7 +1210,7 @@
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="弹幕字号" FontSize="12.5" Width="66"
+                            <TextBlock Grid.Column="0" Text="弹幕字号" FontSize="{DynamicResource Fs125}" Width="66"
                                        VerticalAlignment="Center"
                                        Foreground="{DynamicResource TextSecondaryBrush}" />
                             <Slider Grid.Column="1" Style="{StaticResource SettingsSliderStyle}"
@@ -1079,7 +1218,7 @@
                                     Minimum="50" Maximum="300" TickFrequency="25"
                                     IsSnapToTickEnabled="True"
                                     Value="{Binding DanmakuFontScalePercent, Mode=TwoWay}" />
-                            <TextBlock Grid.Column="2" Text="{Binding DanmakuFontScaleText}" FontSize="12.5"
+                            <TextBlock Grid.Column="2" Text="{Binding DanmakuFontScaleText}" FontSize="{DynamicResource Fs125}"
                                        MinWidth="66" TextAlignment="Right" VerticalAlignment="Center"
                                        Foreground="{DynamicResource TextTertiaryBrush}" />
                         </Grid>
@@ -1087,10 +1226,10 @@
                         <!-- 速度: 用五个档位而不是滑杆, 与 B 站客户端的观感一致(见 DanmakuMotion 的说明) -->
                         <StackPanel Margin="0,12,0,0">
                             <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="弹幕速度" FontSize="12.5"
+                                <TextBlock Text="弹幕速度" FontSize="{DynamicResource Fs125}"
                                            VerticalAlignment="Center"
                                            Foreground="{DynamicResource TextSecondaryBrush}" />
-                                <TextBlock Text="{Binding DanmakuSpeedText}" FontSize="12.5"
+                                <TextBlock Text="{Binding DanmakuSpeedText}" FontSize="{DynamicResource Fs125}"
                                            Margin="12,0,0,0" VerticalAlignment="Center"
                                            Foreground="{DynamicResource AccentTextBrush}" />
                             </StackPanel>
@@ -1148,9 +1287,9 @@
                                        HorizontalAlignment="Center" VerticalAlignment="Center" />
                         </Border>
                         <StackPanel Grid.Column="1" Margin="16,0,0,0" VerticalAlignment="Center">
-                            <TextBlock Text="{Binding UserName}" FontSize="15" FontWeight="SemiBold"
+                            <TextBlock Text="{Binding UserName}" FontSize="{DynamicResource Fs150}" FontWeight="SemiBold"
                                        TextTrimming="CharacterEllipsis" />
-                            <TextBlock FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}">
+                            <TextBlock FontSize="{DynamicResource Fs120}" Foreground="{DynamicResource TextSecondaryBrush}">
                                 <Run Text="Lv." /><Run Text="{Binding UserLevel, Mode=OneWay}" />
                                 <Run Text=" · " /><Run Text="{Binding UserCoins, Mode=OneWay}" /><Run Text=" 硬币" />
                             </TextBlock>
@@ -1196,7 +1335,7 @@
                                  用户要的就是"到底存在哪"这一个信息) -->
                             <TextBlock Text="{Binding CacheLocation}"
                                        Style="{StaticResource SettingsRowDescStyle}"
-                                       TextWrapping="Wrap" />
+                                       TextWrapping="Wrap" LineHeight="{DynamicResource Lh190}" />
                             <TextBlock Text="{Binding CacheLocationHint}"
                                        Style="{StaticResource SettingsRowDescStyle}"
                                        Foreground="{DynamicResource TextTertiaryBrush}" />
@@ -1284,7 +1423,7 @@
                             </Border.Background>
                         </Border>
                         <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
-                            <TextBlock Text="BiliDesk" FontSize="14" FontWeight="SemiBold" />
+                            <TextBlock Text="BiliDesk" FontSize="{DynamicResource Fs140}" FontWeight="SemiBold" />
                             <TextBlock Text="{Binding RuntimeInfo}" Style="{StaticResource MetaTextStyle}" />
                         </StackPanel>
                     </StackPanel>
@@ -1303,12 +1442,92 @@
             <Border Style="{StaticResource SettingsCardStyle}">
                 <StackPanel>
                     <Grid Style="{StaticResource SettingsRowStyle}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                            <TextBlock Text="自动检查更新" Style="{StaticResource SettingsRowTitleStyle}" />
+                            <TextBlock Text="{Binding AutoCheckUpdateHint}"
+                                       Style="{StaticResource SettingsRowDescStyle}" />
+                        </StackPanel>
+                        <CheckBox Grid.Column="1" Style="{StaticResource SettingsToggleStyle}"
+                                  VerticalAlignment="Center"
+                                  IsChecked="{Binding AutoCheckUpdate, Mode=TwoWay}" />
+                    </Grid>
+                    <Border Style="{StaticResource SettingsRowDivider}" />
+                    <Grid Style="{StaticResource SettingsRowStyle}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                            <TextBlock Text="检查更新" Style="{StaticResource SettingsRowTitleStyle}" />
+                            <TextBlock Text="{Binding UpdateStatusText}"
+                                       Style="{StaticResource SettingsRowDescStyle}"
+                                       Visibility="{Binding UpdateStatusText, Converter={StaticResource StrToVis}}" />
+                        </StackPanel>
+                        <Button Grid.Column="1" Content="检查更新" Style="{StaticResource SubtleButtonStyle}"
+                                VerticalAlignment="Center"
+                                Command="{Binding CheckUpdateCommand}" />
+                    </Grid>
+                    <Border Style="{StaticResource SettingsRowDivider}" />
+                    <Grid Style="{StaticResource SettingsRowStyle}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                            <TextBlock Text="使用更新镜像源" Style="{StaticResource SettingsRowTitleStyle}" />
+                            <TextBlock Text="开启后检查更新与下载通过镜像访问 GitHub，关闭则直连"
+                                       Style="{StaticResource SettingsRowDescStyle}" TextWrapping="Wrap" LineHeight="{DynamicResource Lh190}" />
+                        </StackPanel>
+                        <CheckBox Grid.Column="1" Style="{StaticResource SettingsToggleStyle}"
+                                  VerticalAlignment="Center"
+                                  IsChecked="{Binding UseUpdateMirror, Mode=TwoWay}" />
+                    </Grid>
+                    <Border Style="{StaticResource SettingsRowDivider}" />
+                    <Grid Style="{StaticResource SettingsRowStyle}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                            <TextBlock Text="镜像源" Style="{StaticResource SettingsRowTitleStyle}" />
+                            <TextBlock Text="{Binding UpdateMirrorHint}" Style="{StaticResource SettingsRowDescStyle}"
+                                       TextWrapping="Wrap" LineHeight="{DynamicResource Lh190}" />
+                        </StackPanel>
+                        <ComboBox Grid.Column="1" Width="260" VerticalAlignment="Center"
+                                  Style="{StaticResource SettingsComboStyle}"
+                                  ItemsSource="{Binding UpdateMirrorOptions}"
+                                  SelectedItem="{Binding UpdateMirrorPreset, Mode=TwoWay}"
+                                  IsEnabled="{Binding UseUpdateMirror}" />
+                    </Grid>
+                    <Border Style="{StaticResource SettingsRowDivider}"
+                            Visibility="{Binding IsCustomUpdateMirror, Converter={StaticResource BoolToVis}}" />
+                    <Grid Style="{StaticResource SettingsRowStyle}"
+                          Visibility="{Binding IsCustomUpdateMirror, Converter={StaticResource BoolToVis}}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                            <TextBlock Text="自定义镜像地址" Style="{StaticResource SettingsRowTitleStyle}" />
+                            <TextBlock Text="支持前缀（https://gh-proxy.com/）或含 {url} 的模板"
+                                       Style="{StaticResource SettingsRowDescStyle}" TextWrapping="Wrap" LineHeight="{DynamicResource Lh190}" />
+                        </StackPanel>
+                        <TextBox Grid.Column="1" Width="260" VerticalAlignment="Center"
+                                 Style="{StaticResource FluentTextBoxStyle}"
+                                 Text="{Binding UpdateMirrorCustom, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" />
+                    </Grid>
+                    <Border Style="{StaticResource SettingsRowDivider}" />
+                    <Grid Style="{StaticResource SettingsRowStyle}">
                         <StackPanel VerticalAlignment="Center">
                             <TextBlock Text="版本号" Style="{StaticResource SettingsRowTitleStyle}" />
                             <TextBlock Text="电视版通过独立便携包更新。"
                                        Style="{StaticResource SettingsRowDescStyle}" />
                         </StackPanel>
-                        <TextBlock Text="{Binding VersionNumber}" FontSize="13"
+                        <TextBlock Text="{Binding VersionNumber}" FontSize="{DynamicResource Fs130}"
                                    FontWeight="SemiBold" VerticalAlignment="Center"
                                    HorizontalAlignment="Right"
                                    Foreground="{DynamicResource TextSecondaryBrush}" />
@@ -1342,7 +1561,7 @@
                                            HorizontalAlignment="Center" VerticalAlignment="Center" />
                             </Border>
                             <StackPanel Grid.Column="1" Margin="12,0,0,0" VerticalAlignment="Center">
-                                <TextBlock Text="GitHub 仓库" FontWeight="SemiBold" FontSize="14" />
+                                <TextBlock Text="GitHub 仓库" FontWeight="SemiBold" FontSize="{DynamicResource Fs140}" />
                                 <TextBlock Text="{Binding GitHubRepoUrl}"
                                            Style="{StaticResource MetaTextStyle}" Margin="0,2,0,0" />
                                 <TextBlock Text="源码、版本发布与更新说明都在这里"
@@ -1378,7 +1597,7 @@
                                            HorizontalAlignment="Center" VerticalAlignment="Center" />
                             </Border>
                             <StackPanel Grid.Column="1" Margin="12,0,0,0" VerticalAlignment="Center">
-                                <TextBlock Text="问题反馈" FontWeight="SemiBold" FontSize="14" />
+                                <TextBlock Text="问题反馈" FontWeight="SemiBold" FontSize="{DynamicResource Fs140}" />
                                 <TextBlock Text="{Binding FeedbackUrl}"
                                            Style="{StaticResource MetaTextStyle}" Margin="0,2,0,0" />
                                 <TextBlock Text="遇到 Bug 或有功能建议, 欢迎在这里提一条"
@@ -1391,6 +1610,71 @@
                                        Foreground="{DynamicResource TextTertiaryBrush}" />
                         </Grid>
                     </Button>
+                </StackPanel>
+            </Border>
+
+            <!-- ============ 问题诊断(2026-11-28 新增) ============
+                 放在「开源与反馈」之后、「声明」之前: 这一段是"给开发者取材"的入口,
+                 与它上面的"问题反馈"入口是连着的(反馈时把导出的报告一起发上来)。 -->
+            <ContentControl ContentTemplate="{StaticResource SectionHeaderTemplate}"
+                            Content="问题诊断" />
+
+            <Border Style="{StaticResource SettingsCardStyle}">
+                <StackPanel>
+                    <!-- 一键导出诊断报告 -->
+                    <Grid Style="{StaticResource SettingsRowStyle}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                            <TextBlock Text="导出诊断报告" Style="{StaticResource SettingsRowTitleStyle}" />
+                            <TextBlock Text="{Binding ExportReportHint}"
+                                       Style="{StaticResource SettingsRowDescStyle}"
+                                       TextWrapping="Wrap" LineHeight="{DynamicResource Lh190}" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button Content="打开目录" Style="{StaticResource SubtleButtonStyle}"
+                                    Padding="12,5" Margin="0,0,8,0"
+                                    Command="{Binding OpenReportFolderCommand}"
+                                    ToolTip="打开报告所在的文件夹" />
+                            <Button Content="导出报告" Style="{StaticResource SubtleButtonStyle}"
+                                    Padding="12,5"
+                                    Command="{Binding ExportDiagnosticReportCommand}"
+                                    ToolTip="把日志与系统信息打包成一个 zip, 存到「下载」文件夹" />
+                        </StackPanel>
+                    </Grid>
+
+                    <Border Style="{StaticResource SettingsRowDivider}" />
+
+                    <!-- 冻结统计: 客观测出来的"这次运行卡过几次" -->
+                    <Grid Style="{StaticResource SettingsRowStyle}">
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="界面卡住检测" Style="{StaticResource SettingsRowTitleStyle}" />
+                            <TextBlock Text="{Binding FreezeStatsText}"
+                                       Style="{StaticResource SettingsRowDescStyle}"
+                                       TextWrapping="Wrap" LineHeight="{DynamicResource Lh190}" />
+                        </StackPanel>
+                    </Grid>
+
+                    <Border Style="{StaticResource SettingsRowDivider}" />
+
+                    <!-- 崩溃转储开关 -->
+                    <Grid Style="{StaticResource SettingsRowStyle}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                            <TextBlock Text="崩溃转储" Style="{StaticResource SettingsRowTitleStyle}" />
+                            <TextBlock Text="{Binding CrashDumpHint}"
+                                       Style="{StaticResource SettingsRowDescStyle}"
+                                       TextWrapping="Wrap" LineHeight="{DynamicResource Lh190}" />
+                        </StackPanel>
+                        <CheckBox Grid.Column="1" Style="{StaticResource SettingsToggleStyle}"
+                                  VerticalAlignment="Center"
+                                  IsChecked="{Binding CrashDumpEnabled, Mode=TwoWay}" />
+                    </Grid>
                 </StackPanel>
             </Border>
 
@@ -1409,6 +1693,100 @@
                             Command="{Binding ShowDisclaimerCommand}" />
                 </Grid>
             </Border>
+        </StackPanel>
+    </DataTemplate>
+    <!-- ==================== 快捷键(2026-11-28) ==================== -->
+    <!-- 数据来自 Models/ShortcutCatalog + ViewModels/SettingsViewModel.ShortcutGroups。
+         ★ 本模板只负责"怎么显示": 改绑逻辑在 Services/ShortcutService,
+           录制交互在 Views/Controls/ShortcutBox。 -->
+    <DataTemplate x:Key="ShortcutTabTemplate">
+        <StackPanel>
+
+            <ContentControl ContentTemplate="{StaticResource SectionHeaderTemplate}"
+                            Content="快捷键" />
+
+            <Border Style="{StaticResource SettingsCardStyle}">
+                <Grid Style="{StaticResource SettingsRowStyle}">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                        <TextBlock Text="自定义按键" Style="{StaticResource SettingsRowTitleStyle}" />
+                        <TextBlock Text="点击右侧按键框后按下新的组合键; Esc 取消, Backspace / Delete 清空绑定"
+                                   Style="{StaticResource SettingsRowDescStyle}" />
+                        <TextBlock Text="长按快进、Shift 加速等手势会跟随新按键; 鼠标手势(中键自动滚动、侧键返回等)保持固定"
+                                   Style="{StaticResource SettingsRowDescStyle}"
+                                   Foreground="{DynamicResource TextTertiaryBrush}" />
+                    </StackPanel>
+                    <Button Grid.Column="1" Content="全部恢复默认"
+                            Style="{StaticResource SubtleButtonStyle}"
+                            Padding="12,5" VerticalAlignment="Center"
+                            Command="{Binding ResetAllShortcutsCommand}" />
+                </Grid>
+            </Border>
+
+            <ItemsControl ItemsSource="{Binding ShortcutGroups}">
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                        <StackPanel>
+                            <ContentControl ContentTemplate="{StaticResource SectionHeaderTemplate}"
+                                            Content="{Binding Title}" />
+
+                            <Border Style="{StaticResource SettingsCardStyle}">
+                                <ItemsControl ItemsSource="{Binding Items}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <StackPanel>
+                                                <!-- 组内第一行不画顶部线: 卡片 Padding 已经留了留白 -->
+                                                <Border Style="{StaticResource SettingsRowDivider}"
+                                                        Visibility="{Binding IsFirst, Converter={StaticResource InvBoolToVis}}" />
+
+                                                <Grid Style="{StaticResource SettingsRowStyle}">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                                        <TextBlock Text="{Binding Title}"
+                                                                   Style="{StaticResource SettingsRowTitleStyle}" />
+                                                        <TextBlock Text="{Binding Description}"
+                                                                   Style="{StaticResource SettingsRowDescStyle}"
+                                                                   TextWrapping="Wrap" LineHeight="{DynamicResource Lh190}" />
+                                                    </StackPanel>
+
+                                                    <StackPanel Grid.Column="1" Orientation="Horizontal"
+                                                                VerticalAlignment="Center">
+                                                        <!-- 改过的行才有"恢复默认"; 默认行不显示, 免得满屏小按钮 -->
+                                                        <Button Style="{StaticResource BareIconButtonStyle}"
+                                                                Width="30" Height="30" Margin="0,0,4,0"
+                                                                Command="{Binding ResetCommand}"
+                                                                Visibility="{Binding IsDefault, Converter={StaticResource InvBoolToVis}}"
+                                                                ToolTip="恢复这一项的默认按键"
+                                                                AutomationProperties.Name="恢复默认按键">
+                                                            <Path Data="{StaticResource RefreshIconGeometry}"
+                                                                  Width="14" Height="14" Stretch="Uniform"
+                                                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                                  StrokeThickness="1.4"
+                                                                  StrokeLineJoin="Round"
+                                                                  StrokeStartLineCap="Round"
+                                                                  StrokeEndLineCap="Round" />
+                                                        </Button>
+
+                                                        <controls:ShortcutBox Style="{StaticResource ShortcutBoxStyle}"
+                                                                              Gesture="{Binding Gesture, Mode=TwoWay}"
+                                                                              ToolTip="点击后按下新的组合键; Backspace / Delete 清空" />
+                                                    </StackPanel>
+                                                </Grid>
+                                            </StackPanel>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </Border>
+                        </StackPanel>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
         </StackPanel>
     </DataTemplate>
 </ResourceDictionary>

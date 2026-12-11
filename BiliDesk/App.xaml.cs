@@ -18,8 +18,8 @@ public partial class App : Application
     /// 同步点(漏一个就会出现"关于页写 1.2.3、安装包文件名还是 1.2.2"这种不一致):
     ///   BiliDesk.csproj 的 &lt;Version&gt;、Publish\installer.iss 的 MyAppVersion、发布.ps1 的默认 $Version。
     /// </summary>
-    public const string AppVersion = "1.8.6";
-    internal const string TvVersion = "1.8.6-tv.4";
+    public const string AppVersion = "1.9.6";
+    internal const string TvVersion = "1.9.6-tv.8";
     internal const string TvProductName = "BiliDeskTV";
 
     public static MainViewModel MainVm { get; } = new();
@@ -83,6 +83,10 @@ public partial class App : Application
             if (args.ExceptionObject is Exception ex) ReportError(ex);
         };
 
+        // 悬停提示默认要等 1000ms(系统 MouseHoverTime), 用户要求"出现得快一点"(2026-11-27)。
+        // 放在建窗口之前: 全局默认值一改, 之后创建的每一个 ToolTip 都按新延时走。
+        ToolTipTiming.Apply();
+
         // ★★★ 探针/测试宿主: 只提供 App.xaml 资源, 不跑真实启动流程。
         //   2026-11-17 修"agent 一执行任务就弹『找不到资源 assets/app.png』":
         //   探针在自己的 EXE 里 new App(), 入口程序集不是 BiliDesk —— 上面的兜底只记日志,
@@ -114,9 +118,25 @@ public partial class App : Application
         // 初始化数据目录与各项服务
         AppPaths.Init();
         Svc.Settings.Load();
+        // 快捷键覆盖项存在 settings.json 里, 读盘后要立刻建好生效映射 ——
+        // 漏了这一步的表现是"设置里明明改过键, 重启后又全变回默认"。
+        Svc.Shortcuts.Reload();
         // 列表屏蔽条件存在 settings.json 里, 必须在 Load 之后同步一次。
         // (FilterService 构造时也读, 这行是兜住"更早被 XAML 的 x:Static 提前实例化"的顺序意外)
         FilterService.Instance.Reload();
+        // ★ 崩溃转储: 按设置登记/移除 LocalDumps 与转储目录。
+        //   createdump 只在**进程启动前**认环境变量(见 CrashDumpService), 所以如果设置开着、
+        //   而本进程不是带 DOTNET_Dbg* 启动的, 这里带环境变量重启自己一次 ——
+        //   否则 WPF Invariant.FailFast / 原生崩溃一个转储都不会留下。
+        //   放在单实例闸门之后、建窗口之前: 只有第一个实例重启, 用户看不到窗口闪动。
+        Svc.Settings.ApplyCrashDumpSetting();
+        if (Svc.Settings.CrashDumpEnabled
+            && CrashDumpService.TryRelaunchForCrashDump(CrashDumpService.DefaultDumpDirectory))
+        {
+            SingleInstance.ReleaseForRelaunch();
+            Shutdown(0);
+            return;
+        }
         Svc.Theme.Initialize();
         Svc.Session.Load();
         // 本机观看历史(history.json)已整体移除: 历史统一看 B 站账号的云端记录。
@@ -139,10 +159,35 @@ public partial class App : Application
         // 观感一顿一顿的(2026-11-07 用户要求改成有滑动的曲线)。
         WheelScroll.Install();
 
+        // ★★★ UI 线程冻结看门狗(2026-11-28 新增)。
+        //   用户报"窗口冻住 → 进程消失", 而冻结中的 UI 线程跑不了任何异常处理器,
+        //   .NET 的兜底也在那个线程上 ⇒ errors.txt 里一个字都没有。
+        //   这个看门狗从**后台线程**去问 UI 线程"在吗", 累计等不到回复就认定冻结,
+        //   并当场把"当时卡在哪"(靠 DiagnosticsState 的操作标记)写进日志。
+        //   ★ 必须放在 Dispatcher 已就绪之后(构造时要用 Dispatcher), 也必须在
+        //   单实例闸门之后 —— 第二个实例不该再起一个看门狗。
+        Svc.FreezeWatchdog = new UiFreezeWatchdog(Dispatcher);
+        Svc.FreezeWatchdog.Start();
+        DiagnosticsState.Note("程序启动, 版本 " + AppVersion);
+
+        // ★★★ UI 延迟常驻监控(2026-12-05 新增)。
+        //   看门狗只抓 >5s 的灾难级冻结; 而用户平时抱怨的"卡"多半是几十毫秒的持续占用,
+        //   那些永远到不了看门狗的阈值 ⇒ 手里没有任何"平时到底多顺"的基线。
+        //   这里按 250ms 采样一次"期望触发 vs 实际触发"的差值, 每分钟汇总 p50/p95/max
+        //   写进诊断状态(不占事件流水, 只有明显变差才追加一条)。
+        //   ★ 必须放在 Dispatcher 就绪之后(构造时要用它), 也必须在单实例闸门之后。
+        //   ★ 设 BILIDESK_NO_UI_LATENCY=1 可完全关闭(与其它诊断开关同风格)。
+        Svc.UiLatency = new UiLatencyMonitor(Dispatcher);
+        Svc.UiLatency.Start();
+
         // 顺带清理短视频的本地合流缓存(vcache)。
         // 平时每次合流完都会清一次, 这里再补一道: 用户如果从此不再看短视频,
         // 那批文件就再也没机会被清理了。放线程池里跑, 不占启动时间。
         _ = System.Threading.Tasks.Task.Run(ShortVideoCache.Prune);
+
+        // 播放缓存(pcache, issue #67)的残留清理: 它是**会话级**临时缓存, 只在某个播放窗口
+        // 存活期间有效。正常关窗会删; 这里兜底上次崩溃/强杀留下的目录。同样丢线程池。
+        _ = System.Threading.Tasks.Task.Run(PlaybackCacheService.Instance.PruneStale);
 
         // 封面图磁盘缓存(imgcache)的自动清理。
         // ★ 必须放在启动时做一次: 用户关了程序之后, 上一次会话里攒下的冷门封面
@@ -305,11 +350,11 @@ public partial class App : Application
                 // 上限保护: errors.txt 只保留最近的错误(发布后没有任何清理它的途径,
                 // 无限追加会在装了几年后变成几十 MB 的"古董日志", 反而没人看)。
                 // ★ 2026-11-07 改为轮转而不是整份删除: 旧版超 1MB 直接 f.Delete(),
-                //   正要排查的问题现场说没就没; 挪成 errors.old, 现场永远保留最近两份。
+                //   正要排查的问题现场说没就没; 挪成 errors.txt.old, 现场永远保留最近两份。
                 var f = new FileInfo(AppPaths.LogFile);
                 if (f.Exists && f.Length > 1024 * 1024)
                 {
-                    var old = AppPaths.LogFile + ".old";
+                    var old = AppPaths.RotatedLogFile;
                     try { f.MoveTo(old, overwrite: true); }
                     catch { try { f.Delete(); } catch { /* 挪不掉也删不掉, 追加继续 */ } }
                 }
@@ -373,6 +418,10 @@ public partial class App : Application
     {
         IsExiting = true;
         DynamicNotifyService.Instance.Stop();
+        // ★ 2026-12-05: 这两份落盘已改成"后台合并写"(见 AsyncFileWriter), 退出前必须
+        //   同步排空在途写 —— 否则"最后一次写完就退出"会丢掉那一笔。
+        //   顺序放在 Stop 之后: Stop 不会再产生新的写入。
+        DynamicNotifyService.FlushPendingSaves();
         // 播放进度: 退出前把内存里的最后一次位置落盘(播放器关窗时通常已经写过, 这里是兜底)。
         Svc.PlaybackProgress.Flush();
         // 设置是"异步合并写"的(见 SettingsStore.Save), 退出前把还在队列里的最后一次写入落盘,
@@ -380,6 +429,16 @@ public partial class App : Application
         Svc.Settings.Flush();
         // 托盘图标先摘: 不摘的话 Explorer 会缓存一个"幽灵图标"直到鼠标划过
         TrayService.Instance.Dispose();
+        // 看门狗的探测线程是后台线程(不会拦退出), 但显式停掉更干净:
+        // 退出时 Dispatcher 已经在停, 探测线程会一直等一个永远不会来的派发。
+        Svc.FreezeWatchdog?.Stop();
+        // UI 延迟监控的计时器挂在 Dispatcher 上, 退出时停掉(否则可能在拆窗口期间还 Tick 一次)
+        Svc.UiLatency?.Stop();
+        // 播放缓存: 停掉回环监听、销毁残留会话(正常情况下各播放窗口已自己清过)。
+        PlaybackCacheService.Instance.Shutdown();
+        // 卡片悬停预览: 先停掉预览的 MediaPlayer, 再释放共享 LibVLC —— 顺序反了会让预览的解码线程
+        // 在一个已经销毁的实例上回调(原生访问违例)。
+        VideoPreviewService.Instance.Shutdown();
         VlcCore.Shutdown();
         base.OnExit(e);
     }
