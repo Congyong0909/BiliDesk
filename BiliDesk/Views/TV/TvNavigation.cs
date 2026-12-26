@@ -11,11 +11,15 @@ internal static class TvNavigation
 {
     internal const long FooterWrapDelayMs = 450;
 
+    internal static bool SuppressPlaybackBack(long now, long? hiddenAt) =>
+        hiddenAt.HasValue && now - hiddenAt.Value is >= 0 and < 1000;
+
     internal static bool CanWrapFromFooter(bool repeat, long now, long allowedAt) => !repeat && now >= allowedAt;
 
-    internal static TvPlayerAction PlayerAction(TvPlayerLayer layer, TvKey key, bool progressFocused = false) =>
-        (layer, key, progressFocused) switch
+    internal static TvPlayerAction PlayerAction(TvPlayerLayer layer, TvKey key, bool progressFocused = false, bool live = false) =>
+        (layer, key, progressFocused && !live) switch
     {
+        (TvPlayerLayer.Hidden, TvKey.Left or TvKey.Right, _) when live => TvPlayerAction.ShowControls,
         (TvPlayerLayer.Hidden, TvKey.Left, _) or (TvPlayerLayer.Controls, TvKey.Left, true) => TvPlayerAction.SeekBack,
         (TvPlayerLayer.Hidden, TvKey.Right, _) or (TvPlayerLayer.Controls, TvKey.Right, true) => TvPlayerAction.SeekForward,
         (TvPlayerLayer.Hidden, TvKey.Up, _) => TvPlayerAction.VolumeUp,

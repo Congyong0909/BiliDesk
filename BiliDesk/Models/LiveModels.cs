@@ -3,6 +3,8 @@ using System.ComponentModel;
 
 namespace BiliDesk.Models;
 
+public enum LiveListOrder { Popular, Latest }
+
 /// <summary>
 /// 直播父分区(网游 / 手游 / 单机游戏 / 娱乐 …)。
 ///

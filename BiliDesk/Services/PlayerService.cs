@@ -66,7 +66,8 @@ public class PlayerService
     public void PlayVideo(string bvid, string? title = null, BiliDesk.Models.BangumiPlaylist? bangumi = null)
         => Play(title, win => win.PlayVideo(bvid, bangumi));
 
-    internal bool PlayTvVideo(VideoItem video, TvWindow owner, Action<SearchUserItem?> onReturn)
+    internal bool PlayTvVideo(VideoItem video, TvWindow owner, Action<SearchUserItem?> onReturn,
+        BangumiPlaylist? bangumi = null)
     {
         var win = GetOrCreateWindow();
         if (win == null) return false;
@@ -78,7 +79,11 @@ public class PlayerService
             onReturn(win.TvRequestedCreator);
         }
         win.IsVisibleChanged += Return;
-        Start(win, video.Title, player => player.PlayVideo(video.Bvid));
+        Start(win, video.Title, player =>
+        {
+            if (video.IsLive) player.PlayLive(video.RoomId, video.Title);
+            else player.PlayVideo(video.Bvid, bangumi);
+        });
         return true;
     }
 

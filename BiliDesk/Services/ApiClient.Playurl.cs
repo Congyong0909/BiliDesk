@@ -446,7 +446,7 @@ public partial class ApiClient
         List<(int qn, string label)> qualities, int actualQn, string? audioUrl, DashStreams? remux,
         long lastPlayMs, long lastPlayCid, List<int> audioIds, int actualAudioId)>
         GetPlayUrlAsync(string bvid, long cid, int qn = 80, AudioTier? audioTier = null,
-            bool needFullQualityMenu = false, bool forceDash = false, bool tvPlayback = false)
+            bool needFullQualityMenu = false, bool forceDash = false, bool tvPlayback = false, long episodeId = 0)
     {
         var qualities = new List<(int qn, string label)>();
         bool allowDolbyVision = tvPlayback && Svc.Settings.TvDolbyVision;
@@ -489,7 +489,7 @@ public partial class ApiClient
             //      内部换算成 120/4K, 封顶在能正常渲染的最高档)。所以判"是否 ≤720P"必须
             //      **先排除它** —— 直接写 `qn <= 64` 会把 0 也吃进去, 于是用户默认就落进 durl 那条路。
             var isAuto = qn == QualityPreference.AutoQn;
-            if (!isAuto && qn <= 64 && !forceDash)
+            if (episodeId <= 0 && !isAuto && qn <= 64 && !forceDash)
             {
                 // ★ 目录请求与 durl **并行**: 只在首次加载(needFullQualityMenu)时发,
                 //   起播延迟取两者较慢的那个, 而不是两次请求相加。失败返回空表, 下面回退
@@ -550,9 +550,17 @@ public partial class ApiClient
                 ["fnver"] = "0",
                 ["fourk"] = "1"
             };
-            ApplyTryLook(ps);
-            var (code, _, data) = await GetJsonAsync(
-                "https://api.bilibili.com/x/player/wbi/playurl", ps, sign: true);
+            // 番剧与影视由剧集接口按当前账号返回可播流，画质和音轨选择沿用同一套 DASH 逻辑。
+            if (episodeId > 0) ps["ep_id"] = episodeId.ToString();
+            else ApplyTryLook(ps);
+            var (code, message, data) = episodeId > 0
+                ? await GetJsonAsync("https://api.bilibili.com/pgc/player/web/playurl", ps,
+                    referer: $"https://www.bilibili.com/bangumi/play/ep{episodeId}", payloadKey: "result")
+                : await GetJsonAsync("https://api.bilibili.com/x/player/wbi/playurl", ps, sign: true);
+            if (episodeId > 0 && (code != 0 || data == null))
+                return (false, message ?? "无法获取本集播放地址。", null, new(), 0, qualities, 0, null, null, 0, 0, new(), 0);
+            if (episodeId > 0 && data is { } episode && GetInt(episode, "is_preview") == 1)
+                return (false, "本集仅提供试看，请确认登录状态和观看权限。", null, new(), 0, qualities, 0, null, null, 0, 0, new(), 0);
             if (code == 0 && data != null &&
                 data.Value.TryGetProperty("dash", out var dash) && dash.ValueKind == JsonValueKind.Object)
             {
@@ -796,6 +804,8 @@ public partial class ApiClient
             // ---- 2. 回退 durl 单流 ----
             // 手术前 durl 只在这条"兜底"路径上被用到; 现在它同时也是 ≤720P 的**主路**。
             // 这里仍然保留兜底: DASH 取不到(付费/大会员/该档无源)时, 单流往往还能救回来。
+            if (episodeId > 0)
+                return (false, "本集暂无可播放的流，请确认观看权限或稍后重试。", null, new(), 0, qualities, 0, null, null, 0, 0, new(), 0);
             var (mUrl2, mBackups2, mQn2, mQualities2, dur2, lastPlayMs2, lastPlayCid2) =
                 await FetchMuxedAsync(bvid, cid, qn);
             if (mUrl2 == null || (tvPlayback && QualityPreference.IsUnsupportedTier(mQn2)))

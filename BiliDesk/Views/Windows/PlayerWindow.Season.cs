@@ -71,6 +71,10 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private BangumiPlaylist? _bangumi;
 
+    private long TvEpisodeId => IsTvPresentation
+        ? _bangumi?.Episodes.FirstOrDefault(ep => ep.Bvid == _currentBvid && (ep.Cid == 0 || ep.Cid == _currentCid))?.EpId ?? 0
+        : 0;
+
     /// <summary>
     /// 由 <see cref="_bangumi"/> **合成**的合集数据(缓存, 避免每集重建 300 多个对象)。
     /// ★ 引用类型, 不在自检清单里; 换番剧时由 <see cref="SetBangumiPlaylist"/> 置空。

@@ -23,8 +23,8 @@ internal partial class TvWindow
 
     private bool TryOpenCardPrompt()
     {
-        if (_loading || ActivePlayer || PromptLayer.IsVisible || Keyboard.FocusedElement is not
-            Button { Content: Card { Video: { } video }, Tag: int index } button || !_cardButtons.Contains(button))
+        if (_loading || ActivePlayer || (_episodes != null && _creator == null) || PromptLayer.IsVisible || Keyboard.FocusedElement is not
+            Button { Content: Card { Video: { IsLive: false } video }, Tag: int index } button || !_cardButtons.Contains(button))
             return false;
 
         var bookmark = new Bookmark(video.Bvid, index, ContentScroll.VerticalOffset);

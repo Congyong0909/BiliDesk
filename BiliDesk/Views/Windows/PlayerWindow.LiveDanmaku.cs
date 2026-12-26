@@ -154,6 +154,7 @@ public partial class PlayerWindow : FluentWindow
         if (running != null && running.RoomId == roomId && running.IsRunning) return;
 
         StopLiveDanmaku();
+        SetLiveDanmakuLinkState(disconnected: false, "连接中…");
 
         var service = new LiveDanmakuService();
         service.Received += OnLiveDanmakuReceived;
@@ -293,6 +294,7 @@ public partial class PlayerWindow : FluentWindow
         if (LiveChatReconnectButton != null)
             LiveChatReconnectButton.Visibility = disconnected ? Visibility.Visible : Visibility.Collapsed;
         if (disconnected && DanmakuCountText != null) DanmakuCountText.Text = "弹幕已断开";
+        _tvPlayback?.UpdateLabel(TvDanmakuCommand, TvLiveDanmakuLabel);
     }
 
     /// <summary>
@@ -301,14 +303,17 @@ public partial class PlayerWindow : FluentWindow
     ///   所以这条路径是"预算用尽"之后唯一的自助恢复手段。
     /// </summary>
     private void OnLiveDanmakuReconnectClick(object sender, RoutedEventArgs e)
+        => ReconnectLiveDanmaku();
+
+    private void ReconnectLiveDanmaku()
     {
         if (_closing || !_isLive || _liveRoomId <= 0) return;
 
         StopLiveDanmaku();
         StartLiveDanmaku(_liveRoomId);
+        if (_mp.IsPlaying) StartLiveDanmakuClock();
         // StopLiveDanmaku 会顺手停掉主播信息定时器(它只做本地格式化, 不发请求), 这里补回来。
         StartLiveInfoTimer();
-        SetLiveDanmakuLinkState(disconnected: false, "连接中…");
     }
 
     /// <summary>
@@ -356,7 +361,7 @@ public partial class PlayerWindow : FluentWindow
             //    ★ 不能"本 tick 不是批次点就丢掉" —— 队列每 tick 都会被清空, 那样 2/3 的
             //      聊天消息会凭空消失(弹幕列表是给人看记录的, 不能这么削峰)。
             //    ★ 缓冲本身有上限: 热门房间一秒几百条时, 保住最新的那些就够了。
-            if (_liveChatPending.Count < LiveChatPendingMax)
+            if (!IsTvPresentation && _liveChatPending.Count < LiveChatPendingMax)
                 _liveChatPending.Add(item);
 
             // ② 视频上的滚动弹幕

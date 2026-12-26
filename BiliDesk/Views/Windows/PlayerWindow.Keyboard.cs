@@ -175,6 +175,17 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void HandleBackRequest()
     {
+        if (_tvPlayback != null)
+        {
+            if (_tvPlayback.Layer == BiliDesk.Views.TV.TvPlayerLayer.Menu) _tvPlayback.CloseMenu();
+            else if (_tvPlayback.Visibility == Visibility.Visible)
+            {
+                _tvPlayback.Hide();
+                FocusTvHost();
+            }
+            else if (!_tvPlayback.SuppressBack) Close();
+            return;
+        }
         // ★ 2026-11-20(issue #98): 评论详情是**最内层**. 旧实现不知道它开着, 在楼中楼里按侧键
         //   会直接 Close() —— 用户看到的是"播放器整个没了, 回到主界面", 而光标下方随即变成
         //   后面的其它窗口(用户报的还是 Firefox 跟着后退)。Esc 与侧键共用本方法, 一处修两边。

@@ -19,7 +19,7 @@ public partial class App : Application
     ///   BiliDesk.csproj 的 &lt;Version&gt;、Publish\installer.iss 的 MyAppVersion、发布.ps1 的默认 $Version。
     /// </summary>
     public const string AppVersion = "1.9.6";
-    internal const string TvVersion = "1.9.6-tv.8";
+    internal const string TvVersion = "1.9.6-tv.10";
     internal const string TvProductName = "BiliDeskTV";
 
     public static MainViewModel MainVm { get; } = new();

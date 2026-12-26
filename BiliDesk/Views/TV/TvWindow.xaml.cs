@@ -16,7 +16,7 @@ namespace BiliDesk.Views.TV;
 
 internal partial class TvWindow : Window
 {
-    private enum Section { Recommend, Popular, Following, History, Favorites, WatchLater, Search, Settings }
+    private enum Section { Recommend, Popular, Live, Following, Subscriptions, History, Favorites, WatchLater, Search, Settings }
 
     // These upstream view models subscribe to application-wide events.
     private static readonly HomeViewModel _home = new();
@@ -39,15 +39,25 @@ internal partial class TvWindow : Window
     internal bool ActivePlayer { get; private set; }
     internal TvTheme Theme { get; }
 
-    private sealed record Card(VideoItem? Video, SearchUserItem? User, double CoverHeight = 0, bool ShowDate = false)
+    private sealed record Card(VideoItem? Video, SearchUserItem? User, double CoverHeight = 0, bool ShowDate = false,
+        bool FollowedLive = false, BangumiItem? Season = null, SpaceCollectionItem? Collection = null)
     {
-        internal string Id => Video?.Bvid ?? User!.Mid.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        internal string Title => Video?.Title ?? User!.Name;
+        internal string Id => Season != null ? $"season:{Season.SeasonId}"
+            : Collection != null ? $"{Collection.Kind}:{Collection.Id}"
+            : Video is { IsLive: true } room ? $"live:{room.RoomId}"
+            : Video?.Bvid ?? User!.Mid.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        internal string Title => Video is { IsLive: true } live && string.IsNullOrWhiteSpace(live.Title)
+            ? $"直播间 {live.RoomId}" : Video?.Title ?? Season?.Title ?? Collection?.DisplayTitle ?? User!.Name;
+        public string DisplayTitle => Title;
+        public string Cover => Video?.Cover ?? Season?.Cover ?? Collection?.Cover ?? "";
+        public string Duration => Video?.Duration ?? Season?.SeasonTypeText ?? Collection?.CountText ?? "";
         public string Byline
         {
             get
             {
-                if (Video == null) return "";
+                if (Season != null) return string.IsNullOrWhiteSpace(Season.CardSubText) ? Season.Subtitle : Season.CardSubText;
+                if (Video == null) return Collection?.PubDateShort ?? "";
+                if (Video.IsLive && !string.IsNullOrWhiteSpace(Video.AreaName)) return $"{Video.Author} · {Video.AreaName}";
                 if (!ShowDate || Video.Pubdate <= 0) return Video.Author;
                 var date = VideoItem.FormatPubDateShort(Video.Pubdate);
                 return string.IsNullOrWhiteSpace(Video.Author) ? date : $"{Video.Author} · {date}";
@@ -66,7 +76,8 @@ internal partial class TvWindow : Window
         SearchBox.Text = _search.Keyword;
         foreach (var (section, label) in new[]
         {
-            (Section.Recommend, "推荐"), (Section.Popular, "热门"), (Section.Following, "关注"), (Section.History, "历史"),
+            (Section.Recommend, "推荐"), (Section.Popular, "热门"), (Section.Live, "直播"),
+            (Section.Following, "关注"), (Section.Subscriptions, "追番追剧"), (Section.History, "历史"),
             (Section.Favorites, "收藏"), (Section.WatchLater, "稍后再看"), (Section.Search, "搜索"), (Section.Settings, "设置")
         })
         {
@@ -74,11 +85,19 @@ internal partial class TvWindow : Window
             _navigation.Add(section, button);
         }
         SourceInitialized += (_, _) => TvDisplay.Place(this, _screen, fullscreen: true);
-        ContentScroll.SizeChanged += (_, _) => SizeCards();
+        ContentScroll.SizeChanged += OnContentScrollSizeChanged;
         ContentScroll.ScrollChanged += (_, _) => UpdateActionsVisibility();
         Loaded += OnLoaded;
         _cursor = new TvCursor(this);
-        Closed += (_, _) => { _closed = true; _noticeTimer?.Stop(); _cursor.Dispose(); Theme.Dispose(); };
+        Svc.Session.Changed += OnLiveSessionChanged;
+        Closed += (_, _) =>
+        {
+            _closed = true;
+            Svc.Session.Changed -= OnLiveSessionChanged;
+            _noticeTimer?.Stop();
+            _cursor.Dispose();
+            Theme.Dispose();
+        };
         PreviewKeyDown += OnPreviewKeyDown;
         AddHandler(Mouse.PreviewMouseUpEvent, new MouseButtonEventHandler(OnPreviewMouseUp), handledEventsToo: true);
     }
@@ -110,6 +129,7 @@ internal partial class TvWindow : Window
     {
         if (_loading) return Task.CompletedTask;
         _creator = null;
+        _episodes = null;
         _creatorHistory.Clear();
         RenderCreatorHeader();
         _section = section;
@@ -120,6 +140,7 @@ internal partial class TvWindow : Window
         Choices.Children.Clear();
         Actions.Children.Clear();
         Actions.Visibility = Visibility.Collapsed;
+        LiveSections.Visibility = Visibility.Collapsed;
         RenderCards(Enumerable.Empty<Card>());
         SearchPanel.Visibility = section == Section.Search ? Visibility.Visible : Visibility.Collapsed;
         return LoadAsync(async () =>
@@ -131,6 +152,12 @@ internal partial class TvWindow : Window
                     break;
                 case Section.Popular:
                     await _home.SwitchToPopularAsync();
+                    break;
+                case Section.Live:
+                    await ReloadLiveAsync();
+                    break;
+                case Section.Subscriptions:
+                    await LoadSubscriptionsAsync(reset: true);
                     break;
                 case Section.Following:
                     var session = Svc.Session.Current;
@@ -187,13 +214,30 @@ internal partial class TvWindow : Window
 
     private void RenderSection()
     {
-        bool showSearch = _section == Section.Search && _creator == null;
+        bool showSearch = _section == Section.Search && _creator == null && _episodes == null;
         SearchPanel.Visibility = showSearch ? Visibility.Visible : Visibility.Collapsed;
         if (showSearch) { RenderSearchKinds(); RenderSuggestions(); }
         Choices.Children.Clear();
         Actions.Children.Clear();
         Status.Text = "";
         RenderCreatorHeader();
+
+        LiveSections.Visibility = IsLiveList ? Visibility.Visible : Visibility.Collapsed;
+        if (_creator == null && _episodes != null)
+        {
+            RenderEpisodes(_episodes);
+            return;
+        }
+        if (_creator == null && _section == Section.Subscriptions)
+        {
+            RenderSubscriptions();
+            return;
+        }
+        if (IsLiveList)
+        {
+            RenderLiveSection();
+            return;
+        }
 
         (IEnumerable<VideoItem>? videos, string error) = _creator is { } creator
             ? (creator.Videos, creator.Error)
@@ -209,7 +253,11 @@ internal partial class TvWindow : Window
             Section.Search => (_search.Results, _search.Error),
             _ => (null, "")
         };
-        RenderCards(showSearch && _search.IsUserSearch
+        RenderCards(_creator is { ShowCollections: true } space
+            ? space.Collections.Select(item => new Card(null, null, Collection: item))
+            : showSearch && _search.IsBangumiSearch
+            ? SeasonCards(_search.BangumiResults)
+            : showSearch && _search.IsUserSearch
             ? _search.UserResults.Where(user => user.Mid > 0).Select(user => new Card(null, user))
             : FilterService.Visible(videos ?? Enumerable.Empty<VideoItem>())
                 .Where(video => !video.IsLive && !string.IsNullOrEmpty(video.Bvid))
@@ -224,6 +272,8 @@ internal partial class TvWindow : Window
             return;
         }
 
+        if (_creator == null && _section == Section.Following)
+            AddButton(Choices, "我的追番追剧", () => OpenSectionAsync(Section.Subscriptions));
         if (_creator == null && (_section is Section.History or Section.Favorites or Section.Following or Section.WatchLater) && !Svc.Session.HasLogin)
         {
             Status.Text = "扫码登录后查看此栏目。";
@@ -231,8 +281,7 @@ internal partial class TvWindow : Window
             return;
         }
 
-        if (_creator != null)
-            AddButton(Choices, "返回上一页", () => { CloseCreator(); return Task.CompletedTask; });
+        if (_creator != null) RenderCreatorActions(_creator);
         if (_creator == null && _section == Section.Following && error.StartsWith("请先登录", StringComparison.Ordinal))
             AddButton(Choices, "扫码登录", LoginAsync);
 
@@ -253,6 +302,8 @@ internal partial class TvWindow : Window
         {
             Status.Text = showSearch && _search.IsIdle ? "选择热搜或历史词，或用键盘输入关键词。"
                 : showSearch && _search.IsUserSearch ? "没有找到 UP 主。"
+                : showSearch && _search.IsBangumiSearch ? "没有找到番剧或影视。"
+                : _creator is { ShowCollections: true } ? "暂无合集或系列。"
                 : _creator == null && _section == Section.Following && _following.HasMore ? "本页暂无视频，可加载更多。" : "暂无视频。";
         }
         if (showSearch && _search.IsIdle && !string.IsNullOrEmpty(_home.HotError))
@@ -283,7 +334,7 @@ internal partial class TvWindow : Window
             return;
         }
 
-        double rowHeight = _cardButtons.LastOrDefault()?.Height ?? 0;
+        double rowHeight = _cardButtons.LastOrDefault()?.ActualHeight ?? 0;
         double remaining = ContentScroll.ScrollableHeight - ContentScroll.VerticalOffset;
         Actions.Visibility = Actions.IsKeyboardFocusWithin || remaining <= rowHeight * 2 + 16
             ? Visibility.Visible : Visibility.Hidden;
@@ -349,7 +400,12 @@ internal partial class TvWindow : Window
         int removed = _cardButtons.Count - retained;
         if (removed > 0)
         {
-            Cards.Children.RemoveRange(retained, removed);
+            int retainedFollowed = Math.Min(retained, FollowedLiveCards.Children.Count);
+            int retainedMain = retained - retainedFollowed;
+            if (retainedFollowed < FollowedLiveCards.Children.Count)
+                FollowedLiveCards.Children.RemoveRange(retainedFollowed, FollowedLiveCards.Children.Count - retainedFollowed);
+            if (retainedMain < Cards.Children.Count)
+                Cards.Children.RemoveRange(retainedMain, Cards.Children.Count - retainedMain);
             _cardButtons.RemoveRange(retained, removed);
         }
         for (int i = retained; i < next.Count; i++)
@@ -357,19 +413,23 @@ internal partial class TvWindow : Window
             var card = next[i];
             var button = new Button
             {
-                Content = card, ContentTemplate = (DataTemplate)FindResource(card.Video == null ? "UserCard" : "VideoCard"),
+                Content = card, ContentTemplate = (DataTemplate)FindResource(card.FollowedLive ? "FollowedLiveCard"
+                    : card.User != null ? "UserCard" : "VideoCard"),
                 Style = (Style)FindResource("TvButton"), Tag = _cardButtons.Count,
                 Padding = new Thickness(4), VerticalContentAlignment = VerticalAlignment.Top,
                 HorizontalContentAlignment = HorizontalAlignment.Stretch
             };
-            System.Windows.Automation.AutomationProperties.SetName(button, card.Title);
+            System.Windows.Automation.AutomationProperties.SetName(button,
+                card.Video is { IsLive: true } room ? $"{room.Author} · 直播中 · {card.Title}" : card.Title);
             button.Click += async (_, _) =>
             {
-                if (card.Video is { } video) Play(video, (int)button.Tag);
+                if (card.Season is { } season) await OpenSeasonAsync(season, (int)button.Tag);
+                else if (card.Collection is { } collection) await OpenCollectionAsync(collection, (int)button.Tag);
+                else if (card.Video is { } video) Play(card, video, (int)button.Tag);
                 else if (card.User is { } user) await OpenCreatorAsync(user, (int)button.Tag);
             };
             _cardButtons.Add(button);
-            Cards.Children.Add(button);
+            (card.FollowedLive ? FollowedLiveCards : Cards).Children.Add(button);
         }
         SizeCards();
     }
@@ -383,8 +443,9 @@ internal partial class TvWindow : Window
         {
             button.Width = cardWidth;
             var card = (Card)button.Content;
-            double coverHeight = card.Video == null ? 0 : Math.Max(0, (cardWidth - 14) * 9 / 16);
-            button.Height = card.Video == null ? 88 : coverHeight + 94;
+            double coverHeight = card.User != null || card.FollowedLive ? 0 : Math.Max(0, (cardWidth - 14) * 9 / 16);
+            // 标题预留两行，作者、日期和时长按实际字号测量。
+            button.Height = card.FollowedLive ? 105 : card.User != null ? 88 : double.NaN;
             if (card.CoverHeight != coverHeight) button.Content = card with { CoverHeight = coverHeight };
         }
     }
@@ -392,6 +453,7 @@ internal partial class TvWindow : Window
     private Task RefreshAsync() => LoadAsync(_section switch
     {
         _ when _creator != null => () => LoadCreatorAsync(reset: true),
+        Section.Live => ReloadLiveAsync,
         Section.Following => () => _following.LoadAsync(reset: true),
         Section.History => ReloadHistoryAsync,
         Section.Favorites => ReloadFavoritesAsync,
@@ -407,6 +469,8 @@ internal partial class TvWindow : Window
         return LoadAsync(_section switch
         {
             _ when _creator != null => () => LoadCreatorAsync(reset: false),
+            Section.Live => () => _liveRecommendations.LoadAsync(_liveRecommendations.Order, loadMore: true),
+            Section.Subscriptions => () => LoadSubscriptionsAsync(reset: false),
             Section.Following => () => _following.LoadAsync(reset: false),
             Section.History => () => _history.LoadAsync(reset: false),
             Section.WatchLater => () => { _watchLater.ShowNextPage(); return Task.CompletedTask; },
@@ -463,11 +527,12 @@ internal partial class TvWindow : Window
         }
     }
 
-    private void Play(VideoItem video, int index)
+    private void Play(Card card, VideoItem video, int index)
     {
         if (_loading || ActivePlayer) return;
-        var bookmark = new Bookmark(video.Bvid, index, ContentScroll.VerticalOffset);
-        ActivePlayer = Svc.Player.PlayTvVideo(video, this, creator => RestorePlaybackFocus(bookmark, creator));
+        var bookmark = new Bookmark(card.Id, index, ContentScroll.VerticalOffset);
+        ActivePlayer = Svc.Player.PlayTvVideo(video, this, creator => RestorePlaybackFocus(bookmark, creator),
+            _creator == null ? _episodes?.Playlist : null);
         if (!ActivePlayer)
             Status.Text = "播放器启动失败。可再次选择视频重试。";
     }
@@ -500,6 +565,7 @@ internal partial class TvWindow : Window
     };
 
     private UIElement? FirstContent() => SearchPanel.IsVisible ? SearchBox
+        : IsLiveList ? LiveFocusRows().SelectMany(row => row).FirstOrDefault() ?? LastOrFirstAction()
         : Choices.Children.OfType<Button>().FirstOrDefault() ?? _cardButtons.FirstOrDefault() ?? LastOrFirstAction();
 
     private static void FocusElement(UIElement element)
@@ -539,12 +605,18 @@ internal partial class TvWindow : Window
         {
             args.Handled = true;
             if (_creator != null) CloseCreator();
+            else if (_episodes != null) CloseEpisodes();
             else if (_section == Section.Recommend) OpenExitPrompt(current);
             else if (current != _navigation[_section]) FocusElement(_navigation[_section]);
             else _ = OpenSectionAsync(Section.Recommend);
             return;
         }
         if (Direction(args.Key) is not { } direction || Keyboard.Modifiers != ModifierKeys.None) return;
+        if (IsLiveList && HandleLiveNavigation(current, args.Key))
+        {
+            args.Handled = true;
+            return;
+        }
         if (current == SearchBox && args.Key is Key.Left or Key.Right) return;
         if (current == SearchBox && args.Key == Key.Up)
         {

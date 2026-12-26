@@ -635,6 +635,7 @@ public partial class PlayerWindow : FluentWindow
         }
         try { _mp.Volume = v; } catch { return; }
         if (VolumeSlider != null) VolumeSlider.Value = v;
+        if (_isLive) _tvPlayback?.UpdateLabel(TvLiveVolumeCommand, TvLiveVolumeLabel);
         if (showHint) ShowVolumeHint(v);
     }
 
@@ -995,7 +996,7 @@ public partial class PlayerWindow : FluentWindow
     {
         var r = rate ?? ReadPlaybackRate();
         if (SpeedText != null) SpeedText.Text = FormatRate(r);
-        _tvPlayback?.UpdateLabel(TvSpeedCommand, TvSpeedLabel(r));
+        if (!_isLive) _tvPlayback?.UpdateLabel(TvSpeedCommand, TvSpeedLabel(r));
     }
 
     private float ReadPlaybackRate()
@@ -1180,6 +1181,7 @@ public partial class PlayerWindow : FluentWindow
                 ? (actualLabel ?? ApiClient.QnToLabel(actualQn))
                 : QualityPreference.LabelOf(Svc.Settings.PreferredQualityQn);
             if (QualityText != null) QualityText.Text = label2;
+            if (_isLive) _tvPlayback?.UpdateLabel(TvQualityCommand, TvLiveQualityLabel);
             // 高亮与实际清晰度匹配的项
             for (var i = 0; i < QualityList.Items.Count; i++)
             {
@@ -1290,7 +1292,7 @@ public partial class PlayerWindow : FluentWindow
             var (_, playErr, main, backups, _, qualities, actualQn, audioUrl, remux,
                  _, _, _, _) =
                 await Svc.Api.GetPlayUrlAsync(_currentBvid, _currentCid, qn,
-                    Svc.Settings.PreferredAudioTier, tvPlayback: IsTvPresentation);
+                    Svc.Settings.PreferredAudioTier, tvPlayback: IsTvPresentation, episodeId: TvEpisodeId);
             if (_closing || loadGeneration != _loadGen) return;
 
             if (selectDolby && (actualQn != QualityMenuPolicy.DolbyVision || string.IsNullOrEmpty(main)))
@@ -1405,6 +1407,15 @@ public partial class PlayerWindow : FluentWindow
 
             _qualities.Clear();
             _qualities.AddRange(qualities);
+            if (IsTvPresentation && actualQn > 0 && actualQn != qn)
+            {
+                ShowTvMessage("该档画质暂不可用，已使用 B 站返回的画质。");
+                if (actualQn == _currentQn)
+                {
+                    HideLoading();
+                    return;
+                }
+            }
             FillQualityMenu(actualQn > 0 ? actualQn : qn);
             if (actualQn > 0) _liveQn = actualQn; else _liveQn = qn;
 

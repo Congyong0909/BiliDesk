@@ -1698,9 +1698,12 @@
                                                FontSize="34" Foreground="#666" HorizontalAlignment="Center" />
                                     <TextBlock x:Name="FailText" Text="播放器初始化失败" Margin="0,12,0,0"
                                                Foreground="#999" FontSize="{DynamicResource Fs130}" />
-                                    <Button Content="重试" Style="{StaticResource AccentButtonStyle}"
-                                            HorizontalAlignment="Center" Margin="0,16,0,0" Padding="24,7"
-                                            Click="OnRetryClick" />
+                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,16,0,0">
+                                        <Button x:Name="RetryPlaybackButton" Content="重试" Style="{StaticResource AccentButtonStyle}"
+                                                Padding="24,7" Click="OnRetryClick" />
+                                        <Button x:Name="TvLiveFailBack" Content="返回直播列表" Style="{StaticResource AccentButtonStyle}"
+                                                Margin="14,0,0,0" Padding="24,7" Visibility="Collapsed" Click="OnTvLiveBackClick" />
+                                    </StackPanel>
                                 </StackPanel>
                             </Border>
 
@@ -2077,6 +2080,11 @@
                                 </Grid>
                             </Border>
 
+                            <Border x:Name="TvLiveBadge" Visibility="Collapsed" IsHitTestVisible="False"
+                                    HorizontalAlignment="Left" VerticalAlignment="Top" Margin="24,22,0,0"
+                                    Padding="12,6" CornerRadius="8" Background="#DA182230" Panel.ZIndex="100">
+                                <TextBlock Text="直播中" Foreground="White" FontWeight="SemiBold" FontSize="{DynamicResource Fs190}" />
+                            </Border>
                             <!-- 电视模式操作提示，显示在视频区顶部。 -->
                             <Border x:Name="TvToastBorder" HorizontalAlignment="Center" VerticalAlignment="Top"
                                     Margin="28,26,28,0" Padding="18,10" CornerRadius="10"

@@ -35,7 +35,7 @@ public partial class PlayerWindow : FluentWindow
 
         var (ok, _, url, backups, durationMs, qualities, actualQn, audio, _, _, _, _, _) =
             await Svc.Api.GetPlayUrlAsync(_currentBvid, _currentCid, qn: 64,
-                audioTier: Svc.Settings.PreferredAudioTier, tvPlayback: IsTvPresentation);
+                audioTier: Svc.Settings.PreferredAudioTier, tvPlayback: IsTvPresentation, episodeId: TvEpisodeId);
         if (_closing || gen != _loadGen || issuedAt != _seekIssuedAt) return;
         _seekMuxLookupInFlight = false;
         if (epoch != _mediaEpoch || _switchingQuality) return;
@@ -150,7 +150,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private async Task RecoverFromStallAsync(long posBeforeRefresh)
     {
-        if (_closing || _mp == null || _stallRecoveryInFlight) return;
+        if (_closing || _mp == null || PlaybackRecoveryInFlight) return;
 
         var gen = _loadGen;
         var attempt = _stallPolicy.Rebuilds;
@@ -249,7 +249,8 @@ public partial class PlayerWindow : FluentWindow
         try
         {
             var (ok, err, main, backups, _, _, actualQn, audioUrl, _, _, _, _, _) =
-                await Svc.Api.GetPlayUrlAsync(bvid, cid, qn, Svc.Settings.PreferredAudioTier, tvPlayback: IsTvPresentation);
+                await Svc.Api.GetPlayUrlAsync(bvid, cid, qn, Svc.Settings.PreferredAudioTier, tvPlayback: IsTvPresentation,
+                    episodeId: TvEpisodeId);
 
             // 期间换了片/换了分P: 结果是上一条的, 丢掉
             if (_closing || gen != _loadGen || _currentCid != cid || qn != _currentQn) return;

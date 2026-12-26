@@ -5,6 +5,25 @@ namespace BiliDesk.Tests;
 public class TvNavigationTests
 {
     [Fact]
+    public void BackIsIgnoredOnlyDuringFirstSecondAfterPanelHides()
+    {
+        Assert.False(TvNavigation.SuppressPlaybackBack(100, null));
+        Assert.True(TvNavigation.SuppressPlaybackBack(200, 200));
+        Assert.True(TvNavigation.SuppressPlaybackBack(1199, 200));
+        Assert.False(TvNavigation.SuppressPlaybackBack(1200, 200));
+    }
+
+    [Fact]
+    public void LiveUsesHorizontalKeysForControlsInsteadOfSeeking()
+    {
+        foreach (TvKey key in new[] { TvKey.Left, TvKey.Right })
+        {
+            Assert.Equal(TvPlayerAction.ShowControls, TvNavigation.PlayerAction(TvPlayerLayer.Hidden, key, live: true));
+            Assert.Equal(TvPlayerAction.Move, TvNavigation.PlayerAction(TvPlayerLayer.Controls, key, progressFocused: true, live: true));
+        }
+    }
+
+    [Fact]
     public void BackClosesMenuThenControlsThenPlayback()
     {
         Assert.Equal(TvPlayerAction.CloseMenu, TvNavigation.PlayerAction(TvPlayerLayer.Menu, TvKey.Back));

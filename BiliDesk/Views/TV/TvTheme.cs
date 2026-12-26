@@ -22,6 +22,8 @@ internal sealed class TvTheme : IDisposable
         ("TvFocus", 0x075D85, 0x8EEAFF),
         ("TvFocusedBackground", 0xD2E6F6, 0x254459),
         ("TvProgressTrack", 0xB7C8DA, 0x39495D),
+        ("TvLiveFollowedBackground", 0xDCEBF8, 0x183648),
+        ("TvLiveText", 0x982444, 0xFFABBF),
     };
 
     private readonly ResourceDictionary _resources = new();

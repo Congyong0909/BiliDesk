@@ -15,6 +15,9 @@ internal partial class TvWindow
     {
         internal SearchUserItem User { get; } = user;
         internal SpaceInfo? Info { get; set; }
+        internal bool ShowCollections { get; init; }
+        internal SpaceCollectionItem? Collection { get; init; }
+        internal IReadOnlyList<SpaceCollectionItem> Collections { get; set; } = Array.Empty<SpaceCollectionItem>();
         internal IReadOnlyList<VideoItem> Videos { get; set; } = Array.Empty<VideoItem>();
         internal int Page { get; set; }
         internal bool HasMore { get; set; }
@@ -28,7 +31,7 @@ internal partial class TvWindow
     private void RenderSearchKinds()
     {
         SearchKinds.Children.Clear();
-        foreach (var (kind, label) in new[] { (ContentKind.Video, "视频"), (ContentKind.User, "UP 主") })
+        foreach (var (kind, label) in new[] { (ContentKind.Video, "视频"), (ContentKind.Bangumi, "番剧影视"), (ContentKind.User, "UP 主") })
         {
             var button = AddButton(SearchKinds, label, () => _search.Kind == kind ? Task.CompletedTask
                 : LoadAsync(() => _search.ChangeKindAsync(kind), () => _cardButtons.FirstOrDefault()
@@ -42,6 +45,29 @@ internal partial class TvWindow
     {
         var bookmark = new Bookmark(((Card)_cardButtons[index].Content).Id, index, ContentScroll.VerticalOffset);
         return OpenCreatorAsync(user, bookmark);
+    }
+
+    private void RenderCreatorActions(CreatorPage creator)
+    {
+        AddButton(Choices, "返回上一页", () => { CloseCreator(); return Task.CompletedTask; });
+        if (creator.Collection != null) return;
+        AddButton(Choices, creator.ShowCollections ? "全部投稿" : "合集和系列", () =>
+        {
+            if (_loading) return Task.CompletedTask;
+            _creator = new CreatorPage(creator.User) { Info = creator.Info, ShowCollections = !creator.ShowCollections };
+            ContentScroll.ScrollToTop();
+            return LoadAsync(() => LoadCreatorAsync(reset: true), () => _cardButtons.FirstOrDefault());
+        });
+    }
+
+    private Task OpenCollectionAsync(SpaceCollectionItem collection, int index)
+    {
+        if (_loading || _creator == null) return Task.CompletedTask;
+        var bookmark = new Bookmark(((Card)_cardButtons[index].Content).Id, index, ContentScroll.VerticalOffset);
+        _creatorHistory.Push((_creator, bookmark));
+        _creator = new CreatorPage(_creator.User) { Info = _creator.Info, Collection = collection };
+        ContentScroll.ScrollToTop();
+        return LoadAsync(() => LoadCreatorAsync(reset: true), () => _cardButtons.FirstOrDefault());
     }
 
     private Task OpenCreatorAsync(SearchUserItem user, Bookmark bookmark)
@@ -81,6 +107,7 @@ internal partial class TvWindow
         var info = creator.Info;
         SectionTitle.Text = !string.IsNullOrWhiteSpace(info?.Name) ? info.Name
             : !string.IsNullOrWhiteSpace(user.Name) ? user.Name : $"UP 主 {user.Mid}";
+        if (creator.Collection != null) SectionTitle.Text += $" · {creator.Collection.DisplayTitle}";
         var face = !string.IsNullOrWhiteSpace(info?.Face) ? info.Face : user.Face;
         Cover.SetSource(CreatorAvatar, face);
         CreatorAvatar.Visibility = string.IsNullOrWhiteSpace(face) ? Visibility.Collapsed : Visibility.Visible;
@@ -98,18 +125,44 @@ internal partial class TvWindow
     private async Task LoadCreatorAsync(bool reset)
     {
         if (_creator is not { } creator) return;
-        const int pageSize = 30;
+        int pageSize = creator.ShowCollections ? 20 : 30;
         int page = reset ? 1 : creator.Page + 1;
-        var (ok, error, videos, total, _) = await Svc.Api.GetSpaceVideosAsync(creator.User.Mid, page, pageSize);
-        creator.Error = ok ? "" : error ?? "投稿加载失败。";
+        if (creator.ShowCollections)
+        {
+            var result = await Svc.Api.GetSpaceCollectionsAsync(creator.User.Mid, page, pageSize);
+            creator.Error = result.ok ? "" : result.err ?? "合集加载失败。";
+            creator.RetryNextPage = !result.ok && !reset;
+            if (!result.ok || result.items == null) return;
+            var previousItems = reset ? Array.Empty<SpaceCollectionItem>() : creator.Collections;
+            creator.Collections = previousItems.Concat(result.items).Where(item => item.Id > 0)
+                .DistinctBy(item => (item.Kind, item.Id)).ToArray();
+            creator.Page = page;
+            creator.HasMore = result.total > 0 ? page * pageSize < result.total
+                : result.items.Count == pageSize && creator.Collections.Count > previousItems.Count;
+            return;
+        }
+        bool ok;
+        string? error;
+        List<VideoItem>? videos;
+        int total;
+        if (creator.Collection is { } collection)
+        {
+            (ok, error, videos, total) = await Svc.Api.GetCollectionVideosAsync(creator.User.Mid, collection.Kind, collection.Id, page, pageSize);
+        }
+        else
+        {
+            (ok, error, videos, total, _) = await Svc.Api.GetSpaceVideosAsync(creator.User.Mid, page, pageSize);
+        }
+        creator.Error = ok ? "" : error ?? "视频加载失败。";
         creator.RetryNextPage = !ok && !reset;
         if (!ok || videos == null) return;
 
         var previous = reset ? Array.Empty<VideoItem>() : creator.Videos;
-        creator.Videos = previous.Concat(videos.Where(item => !string.IsNullOrEmpty(item.Bvid)))
-            .OrderByDescending(item => item.Pubdate)
-            .DistinctBy(item => item.Bvid, StringComparer.Ordinal)
-            .ToArray();
+        foreach (var video in videos)
+            if (string.IsNullOrWhiteSpace(video.Author)) video.Author = creator.Info?.Name ?? creator.User.Name;
+        var merged = previous.Concat(videos.Where(item => !string.IsNullOrEmpty(item.Bvid)));
+        if (creator.Collection == null) merged = merged.OrderByDescending(item => item.Pubdate);
+        creator.Videos = merged.DistinctBy(item => item.Bvid, StringComparer.Ordinal).ToArray();
         creator.Page = page;
         creator.HasMore = total > 0 ? page * pageSize < total
             : videos.Count == pageSize && creator.Videos.Count > previous.Count;

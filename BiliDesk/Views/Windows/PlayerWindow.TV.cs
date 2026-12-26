@@ -67,6 +67,8 @@ public partial class PlayerWindow
         if (_tvPlayback == null) return;
         CancelTvSeek();
         _tvPlayback.Hide();
+        TvLiveBadge.Visibility = Visibility.Collapsed;
+        TvLiveFailBack.Visibility = Visibility.Collapsed;
         TvToastBorder.Visibility = Visibility.Collapsed;
         ClearTvDolbyFallback();
         Activated -= OnTvActivated;
@@ -146,6 +148,11 @@ public partial class PlayerWindow
             Key.Enter => TvKey.Confirm, Key.Escape or Key.Back or Key.BrowserBack => TvKey.Back, _ => null
         };
         if (key == null) return args.Key == Key.F;
+        if (_isLive && FailOverlay.IsVisible)
+        {
+            if (!args.IsRepeat || key is not (TvKey.Confirm or TvKey.Back)) HandleTvLiveFailure(key.Value);
+            return true;
+        }
         if (key == TvKey.Confirm && !FailOverlay.IsVisible && _tvPlayback.PressConfirm(args.IsRepeat)) return true;
         if (args.IsRepeat && key is TvKey.Confirm or TvKey.Back) return true;
         if (key == TvKey.Confirm && FailOverlay.IsVisible)
@@ -156,7 +163,7 @@ public partial class PlayerWindow
             return true;
         }
 
-        switch (TvNavigation.PlayerAction(_tvPlayback.Layer, key.Value, _tvPlayback.IsProgressFocused))
+        switch (TvNavigation.PlayerAction(_tvPlayback.Layer, key.Value, _tvPlayback.IsProgressFocused, live: _isLive))
         {
             case TvPlayerAction.SeekBack: QueueTvSeek(-5_000); break;
             case TvPlayerAction.SeekForward: QueueTvSeek(5_000); break;
@@ -165,9 +172,11 @@ public partial class PlayerWindow
             case TvPlayerAction.ShowControls: ShowTvControls(); break;
             case TvPlayerAction.Move: _tvPlayback.Move(key.Value); break;
             case TvPlayerAction.Invoke: _tvPlayback.Invoke(); break;
-            case TvPlayerAction.CloseMenu: _tvPlayback.CloseMenu(); break;
-            case TvPlayerAction.HideControls: _tvPlayback.Hide(); FocusTvHost(); break;
-            case TvPlayerAction.Exit: Close(); break;
+            case TvPlayerAction.CloseMenu:
+            case TvPlayerAction.HideControls:
+            case TvPlayerAction.Exit:
+                HandleBackRequest();
+                break;
         }
         return true;
     }
@@ -210,6 +219,11 @@ public partial class PlayerWindow
 
     private void ShowTvControls()
     {
+        if (_isLive)
+        {
+            ShowTvLiveControls();
+            return;
+        }
         _tvPlayback?.Show(
             new("播放／暂停", () => OnPlayPauseClick(this, new RoutedEventArgs())),
             new(TvQualityLabel, ShowTvQualities),

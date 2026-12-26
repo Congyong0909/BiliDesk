@@ -201,6 +201,11 @@ public partial class PlayerWindow : FluentWindow
         // 标准语义: 正在播放时显示"暂停"图标(双竖条), 停止/暂停时显示"播放"图标(三角)
         // 用矢量 Path 而非字体图标, 彻底避免字体缺失时显示为方块的问题
         BtnPlay.Content = _mp.IsPlaying ? CreatePauseIcon() : CreatePlayIcon();
+        if (IsTvPresentation && _isLive)
+        {
+            _tvPlayback?.UpdateLabel(TvLivePlayCommand, TvLivePlayLabel);
+            if (_mp.IsPlaying && !FailOverlay.IsVisible) TvLiveBadge.Visibility = Visibility.Visible;
+        }
         // 主窗口的「播放页」按钮靠这条通知切换声波律动(暂停时停在静态高度)。
         // 它只在值真的变了时才发事件, 所以放在这里不会跟着进度心跳反复触发。
         NotifyPlaybackStateChanged();
@@ -1049,7 +1054,7 @@ public partial class PlayerWindow : FluentWindow
             // 位置冻结得够久就重建一次 input —— 这正是用户手动"切一下听视频"做的事。
             // 决策(阈值/退避/上限)全在 StallRecoveryPolicy, 这里只负责执行动作。
             // ★ 正在换清晰度时不算"可救": 那条路自己会重建 input, 两边一起动手会互相打断。
-            var recoverable = !_stallRecoveryInFlight && !_switchingQuality && !_seekMuxLookupInFlight;
+            var recoverable = !PlaybackRecoveryInFlight && !_switchingQuality && !_seekMuxLookupInFlight;
             var action = _stallPolicy.Tick(Environment.TickCount64, frozen: true, recoverable: recoverable);
             HandleStallAction(action, now);
             return;
@@ -1113,7 +1118,7 @@ public partial class PlayerWindow : FluentWindow
         var eligible =
             _mp.IsPlaying
             && !_isSeeking && _pendingSeekMs < 0 && !inSeekGrace
-            && !_switchingQuality && !_stallRecoveryInFlight && !_voutRecoveryInFlight
+            && !_switchingQuality && !PlaybackRecoveryInFlight
             // 拖窗口边缘 / 全屏切换的尺寸重协商期间 vout 本来就可能短暂不出帧, 不算故障。
             && !_modalResizeInProgress && !_placementSettling
             && (LoadingOverlay == null || LoadingOverlay.Visibility != Visibility.Visible)
@@ -1198,7 +1203,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private async Task RecoverFromFrozenVoutAsync(long posMs)
     {
-        if (_closing || _mp == null || _voutRecoveryInFlight) return;
+        if (_closing || _mp == null || PlaybackRecoveryInFlight) return;
 
         var gen = _loadGen;
         _voutRecoveryInFlight = true;
@@ -1359,8 +1364,7 @@ public partial class PlayerWindow : FluentWindow
         {
             baseEligible = playing
                            && !_isSeeking && _pendingSeekMs < 0 && !inSeekGrace
-                           && !_switchingQuality && !_stallRecoveryInFlight && !_voutRecoveryInFlight
-                           && !_audioRecoveryInFlight && !_isFastForwarding
+                           && !_switchingQuality && !PlaybackRecoveryInFlight && !_isFastForwarding
                            && Math.Abs(rate - 1.0f) < 0.01f
                            && !_ended;
         }
@@ -1536,7 +1540,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private async Task RecoverFromAudioAsync(long posMs)
     {
-        if (_closing || _mp == null || _audioRecoveryInFlight) return;
+        if (_closing || _mp == null || PlaybackRecoveryInFlight) return;
         var gen = _loadGen;
         _audioRecoveryInFlight = true;
         try
@@ -1632,7 +1636,6 @@ public partial class PlayerWindow : FluentWindow
         targetMs = Math.Clamp(targetMs, 0, Math.Max(0, length - 500));
 
         var cur = _lastKnownMs > 0 ? _lastKnownMs : 0;
-        var delta = targetMs - cur;
 
         // ★★ 2026-11-05: 同一次点击会被**两条路**各发一次 ——
         //   ValueChanged(点击轨道时 WPF 先把值挪到点击点) + Thumb.DragCompleted
@@ -1703,22 +1706,17 @@ public partial class PlayerWindow : FluentWindow
         //             结果引入"打开黑屏 / 拖进度条卡死"两个更严重的回归(见 RebuildMediaAndSeek),
         //             已回退。真正的无声根因是音量写回被 aout 就绪窗口吞掉, 由
         //             RestoreVolumeWhenReady 那套补写修复 —— 与跳转距离无关。
-        if (_isReliableSeekSource)
+        // 与上游 v2.0.2 一致，密集跳转时让 DASH 音视频从同一个新时钟起步。
+        var now = Environment.TickCount64;
+        if (!_isReliableSeekSource && _seekStability.ShouldRebuildFresh(now))
         {
-            try { _mp.Time = targetMs; } catch { }
-            MarkSeekIssued(targetMs);
+            WriteLibVLCDebug($"[Seek] 连续跳转，重建音视频输入到 {targetMs}ms\n");
+            ClearSeekWatchdog(hideBuffering: false);
+            RebuildMediaAndSeek(targetMs, retryOnFailure: true);
             return;
         }
 
-        // DASH: 短跳(≤150s)实测可靠, 一步到位
-        if (Math.Abs(delta) <= SeekSingleMaxMs)
-        {
-            try { _mp.Time = targetMs; } catch { }
-            MarkSeekIssued(targetMs);
-            return;
-        }
-
-        // 长跳: 发一次, 由看门狗确认; 确认不到就重建一次(见 UpdateProgressUi 的看门狗分支)
+        if (!_isReliableSeekSource) _seekStability.NoteInPlaceSeek(now);
         try { _mp.Time = targetMs; } catch { }
         MarkSeekIssued(targetMs);
     }
@@ -1732,8 +1730,8 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private bool _isReliableSeekSource = true;
 
-    /// <summary>单次 seek 能可靠完成的最大距离(毫秒)。超过它 libvlc 会把位置丢回原处。</summary>
-    private const long SeekSingleMaxMs = 150_000;
+    private readonly SeekStabilityPolicy _seekStability = new();
+    private bool PlaybackRecoveryInFlight => _stallRecoveryInFlight || _audioRecoveryInFlight || _voutRecoveryInFlight;
 
     /// <summary>
     /// 重建 Media 后跳到目标 —— **看门狗放弃时的兜底**(不是长跳的常规路径)。

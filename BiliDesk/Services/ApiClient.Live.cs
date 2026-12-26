@@ -45,7 +45,7 @@ public partial class ApiClient
     ///     「推荐」(parent=0) 仍然保留兜底, 那是"整站没有就换个大户"的既有容错。
     /// </summary>
     public async Task<(bool ok, string? err, List<VideoItem>? items)>
-        GetLiveListAsync(int page = 1, int parentAreaId = 0, int areaId = 0)
+        GetLiveListAsync(int page = 1, int parentAreaId = 0, int areaId = 0, LiveListOrder order = LiveListOrder.Popular)
     {
         try
         {
@@ -54,7 +54,8 @@ public partial class ApiClient
 
             // 推荐 = 全部(0), 拿不到再退回娱乐(1) / 游戏(2);
             // 指定分区时只问这一个分区, 绝不串区。
-            var parents = parentAreaId > 0 ? new[] { parentAreaId } : LiveParentAreas;
+            // 「最新开播」保留同一分区与排序，避免翻页时混入其他分区的结果。
+            var parents = parentAreaId > 0 || order == LiveListOrder.Latest ? new[] { parentAreaId } : LiveParentAreas;
 
             foreach (var parent in parents)
             {
@@ -66,7 +67,7 @@ public partial class ApiClient
                         ["parent_area_id"] = parent.ToString(),
                         ["cate_id"] = "0",
                         ["area_id"] = (parentAreaId > 0 ? areaId : 0).ToString(),
-                        ["sort_type"] = "online",
+                        ["sort_type"] = order == LiveListOrder.Latest ? "live_time" : "online",
                         ["page"] = page.ToString(),
                         ["page_size"] = "20"
                     },
@@ -113,6 +114,11 @@ public partial class ApiClient
                 }
 
                 if (items.Count > 0) return (true, null, items);
+                if (order == LiveListOrder.Latest && page > 1 &&
+                    (data.Value.ValueKind == JsonValueKind.Array && data.Value.GetArrayLength() == 0 ||
+                     data.Value.ValueKind == JsonValueKind.Object && data.Value.TryGetProperty("list", out var list) &&
+                     list.ValueKind == JsonValueKind.Array && list.GetArrayLength() == 0))
+                    return (true, null, items);
                 lastErr = "这个分区现在没有直播";
             }
 

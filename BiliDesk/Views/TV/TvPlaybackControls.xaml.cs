@@ -20,6 +20,9 @@ internal partial class TvPlaybackControls : UserControl
     private readonly Slider _progressSource;
     private readonly DispatcherTimer _seekProgressTimer = new() { Interval = TimeSpan.FromSeconds(2) };
     private bool _previewingSeek;
+    private long? _hiddenAt;
+
+    internal bool SuppressBack => TvNavigation.SuppressPlaybackBack(Environment.TickCount64, _hiddenAt);
     private Button? _holdButton;
     private bool _holdKeyboard;
     private bool _holdTriggered;
@@ -50,7 +53,7 @@ internal partial class TvPlaybackControls : UserControl
         _seekProgressTimer.Tick += (_, _) =>
         {
             _seekProgressTimer.Stop();
-            if (Layer == TvPlayerLayer.Hidden) Visibility = Visibility.Collapsed;
+            if (Layer == TvPlayerLayer.Hidden) Hide();
         };
         Visibility = Visibility.Collapsed;
     }
@@ -60,6 +63,17 @@ internal partial class TvPlaybackControls : UserControl
 
     internal bool IsProgressFocused => _commandFocus == ProgressFocus;
     private Button? SelectedButton => Layer == TvPlayerLayer.Menu ? _menuFocus : _commandFocus;
+
+    internal void SetLiveMode(bool live)
+    {
+        var visibility = live ? Visibility.Collapsed : Visibility.Visible;
+        if (ProgressFocus.Visibility != visibility)
+        {
+            Hide();
+            ProgressFocus.Visibility = visibility;
+        }
+        else CancelHold();
+    }
 
     private void BindPlaybackProgress()
     {
@@ -94,6 +108,7 @@ internal partial class TvPlaybackControls : UserControl
 
     internal void Hide()
     {
+        if (Visibility == Visibility.Visible) _hiddenAt = Environment.TickCount64;
         CancelHold();
         CloseMenu();
         _seekProgressTimer.Stop();
@@ -158,7 +173,7 @@ internal partial class TvPlaybackControls : UserControl
         };
         if (_commandFocus.PredictFocus(direction) is Button candidate && Commands.Children.Contains(candidate))
             SelectCommand(candidate);
-        else if (key == TvKey.Up)
+        else if (key == TvKey.Up && ProgressFocus.IsVisible)
             SelectCommand(ProgressFocus);
     }
 

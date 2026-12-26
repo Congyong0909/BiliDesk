@@ -914,7 +914,8 @@ public partial class PlayerWindow : FluentWindow
     private void ResetForNewMedia()
     {
         CancelTvSeek();
-        _tvPlayback?.CancelHold();
+        _seekStability.Reset();
+        UpdateTvLivePresentation();
         _tvWatchTime.Break();
         ClearTvDolbyFallback();
         // 「N 人正在看」属于"这一条视频": 换片/进直播/开本地文件一律先停表并隐藏,
@@ -1941,7 +1942,7 @@ public partial class PlayerWindow : FluentWindow
             var (playOk, playErr, main, backups, durMs, qualities, actualQn, audioUrl, remux,
                  lastPlayMs, lastPlayCid, _, _) =
                 await Svc.Api.GetPlayUrlAsync(_currentBvid, _currentCid, _currentQn,
-                    Svc.Settings.PreferredAudioTier, needFullQualityMenu: true, tvPlayback: IsTvPresentation);
+                    Svc.Settings.PreferredAudioTier, needFullQualityMenu: true, tvPlayback: IsTvPresentation, episodeId: TvEpisodeId);
             tPlayUrl = sw.ElapsedMilliseconds;
             if (_closing || gen != _loadGen) return;
             // 以前这里不判成败, 直接拿 main 往下走 —— 取不到地址时 main 是 null, 一路走到
@@ -2246,6 +2247,7 @@ public partial class PlayerWindow : FluentWindow
         var isListenAudio = _isListenMode &&
                             string.Equals(url, _listenAudioUrl, StringComparison.Ordinal);
         options.Add(":demux=avformat");
+        _seekStability.Reset();
         if (string.IsNullOrEmpty(audioUrl) && !isListenAudio)
         {
             // 单文件源: 没有 slave, seek 一发即准
@@ -2549,6 +2551,12 @@ public partial class PlayerWindow : FluentWindow
         HideLoading();
         FailOverlay.Visibility = Visibility.Visible;
         FailText.Text = msg;
+        if (IsTvPresentation && _isLive)
+        {
+            _tvPlayback?.Hide();
+            TvLiveBadge.Visibility = Visibility.Collapsed;
+            RetryPlaybackButton.Focus();
+        }
     }
 
     // ------------------------------------------------------------ 加载遮罩(含颜文字彩蛋)

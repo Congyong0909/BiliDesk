@@ -13,12 +13,12 @@
             <DataTemplate x:Key="VideoCard">
                 <StackPanel>
                     <Border Background="{DynamicResource TvCoverBackground}" Height="{Binding CoverHeight}" ClipToBounds="True"
-                            helpers:Cover.Source="{Binding Video.Cover}" />
-                    <TextBlock Text="{Binding Video.Title}" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
+                            helpers:Cover.Source="{Binding Cover}" />
+                    <TextBlock Text="{Binding DisplayTitle}" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
                                Foreground="{DynamicResource TvText}" FontSize="{DynamicResource Fs190}"
-                               LineHeight="{DynamicResource Lh250}" MaxHeight="{DynamicResource Mh25x2}" Margin="0,7,0,0" />
+                               LineHeight="{DynamicResource Lh250}" Height="{DynamicResource Mh25x2}" Margin="0,7,0,0" />
                     <DockPanel Margin="0,5,0,0" LastChildFill="True" TextElement.FontSize="{DynamicResource Fs160}">
-                        <TextBlock DockPanel.Dock="Right" Text="{Binding Video.Duration}" Margin="6,0,0,0"
+                        <TextBlock DockPanel.Dock="Right" Text="{Binding Duration}" Margin="6,0,0,0"
                                    Foreground="{DynamicResource TvTextSecondary}" />
                         <TextBlock Text="{Binding Byline}" TextTrimming="CharacterEllipsis"
                                    Foreground="{DynamicResource TvTextSecondary}" />
@@ -33,6 +33,20 @@
                         <TextBlock Text="{Binding User.Name}" Foreground="{DynamicResource TvText}"
                                    FontSize="{DynamicResource Fs210}" TextTrimming="CharacterEllipsis" />
                         <TextBlock Text="{Binding User.FansText}" FontSize="{DynamicResource Fs160}" Foreground="{DynamicResource TvTextSecondary}" />
+                    </StackPanel>
+                </DockPanel>
+            </DataTemplate>
+            <DataTemplate x:Key="FollowedLiveCard">
+                <DockPanel Margin="8,5" LastChildFill="True">
+                    <Border DockPanel.Dock="Left" Width="56" Height="56" Margin="0,0,10,0" CornerRadius="28"
+                            Background="{DynamicResource TvCoverBackground}" helpers:Cover.Source="{Binding Video.Cover}" />
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Video.Author}" FontSize="{DynamicResource Fs210}" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TvText}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding DisplayTitle}" FontSize="{DynamicResource Fs160}"
+                                   Foreground="{DynamicResource TvTextSecondary}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="直播中" FontSize="{DynamicResource Fs160}" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TvLiveText}" />
                     </StackPanel>
                 </DockPanel>
             </DataTemplate>
@@ -78,6 +92,24 @@
                     </StackPanel>
                 </DockPanel>
                 <WrapPanel x:Name="Choices" Margin="0,0,0,6" />
+                <StackPanel x:Name="LiveSections" Visibility="Collapsed">
+                    <Border Background="{DynamicResource TvLiveFollowedBackground}" CornerRadius="12" Margin="0,0,0,12">
+                        <StackPanel>
+                            <TextBlock Text="我关注的 · 正在直播" FontSize="{DynamicResource Fs230}" FontWeight="SemiBold"
+                                       Foreground="{DynamicResource TvText}" Margin="12,10,8,4" />
+                            <TextBlock x:Name="FollowedLiveStatus" FontSize="{DynamicResource Fs160}" Margin="12,2,12,6"
+                                       Foreground="{DynamicResource TvTextSecondary}" TextWrapping="Wrap" LineHeight="{DynamicResource Lh250}"
+                                       AutomationProperties.LiveSetting="Polite" />
+                            <WrapPanel x:Name="FollowedLiveCards" Margin="0,0,0,4" />
+                            <WrapPanel x:Name="FollowedLiveActions" Margin="8,0,8,4" />
+                        </StackPanel>
+                    </Border>
+                    <WrapPanel Margin="6,0,0,0">
+                        <TextBlock Text="推荐直播" FontSize="{DynamicResource Fs230}" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TvText}" VerticalAlignment="Center" Margin="0,4,12,4" />
+                        <WrapPanel x:Name="LiveOrderButtons" />
+                    </WrapPanel>
+                </StackPanel>
                 <TextBlock x:Name="Status" Margin="5,10,5,12" FontSize="{DynamicResource Fs210}" Foreground="{DynamicResource TvTextSecondary}"
                            TextWrapping="Wrap" LineHeight="{DynamicResource Lh330}" AutomationProperties.LiveSetting="Polite" />
                 <WrapPanel x:Name="Cards" />
